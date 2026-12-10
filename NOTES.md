@@ -24,6 +24,7 @@ Data lives in two places:
 | POST | `/sites` | Create a site from `{"name": "my-site"}` | 400 invalid name, 409 name taken |
 | GET | `/sites/{name}` | Site details, including the active deployment id | 404 unknown site |
 | POST | `/sites/{name}/deployments` | Upload a zip (multipart field `file`); it goes live on success | 400 bad zip, 404 unknown site, 413 too large |
+| GET | `/s/{name}/{path}` | Serve the live site in a browser (`/s/{name}` redirects to `/s/{name}/`) | 404 unknown site, no live deployment, or missing file |
 
 Errors are JSON: `{"error": "..."}`. Server errors (500) are logged in full but return only a generic message, so internal paths or SQL never reach the client.
 
@@ -60,6 +61,12 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **A successful upload goes live immediately.** This is the simplest useful default. Rollback (activating an earlier ready deployment) covers a bad release.
 
+**Sites are served under a path prefix, `/s/{name}/`.** This works on `localhost` with no DNS setup. Because the example sites use relative links (`style.css`, `images/sample1.jpg`), `/s/{name}` without a trailing slash redirects to `/s/{name}/`; otherwise the browser would resolve `style.css` to `/s/style.css` and the page would load unstyled. Subfolders get the same redirect. A real host would use a subdomain per site (`{name}.example.com`), which also isolates each site's cookies and scripts from the others.
+
+**Serving cannot escape the deployment folder.** Files are opened through `os.OpenRoot` (Go 1.24), which confines every lookup to the deployment folder at the OS level, so neither `..` in a path nor a symlink can reach other files. This is defence in depth on top of rejecting symlinks at upload.
+
+**Serving details.** A folder serves its `index.html`; a folder without one returns 404 rather than listing its files. A site's own `404.html` is used for missing pages when present. `http.ServeContent` sets `Content-Type` from the extension and handles HEAD, range requests and `304 Not Modified`. HTML is sent with `Cache-Control: no-cache` so a new deploy or rollback shows up immediately, and every file gets `X-Content-Type-Options: nosniff` so browsers trust the declared type instead of guessing.
+
 **Deployment ids are time-sortable**, e.g. `20261210T150405-a1b2c3d4`: a UTC timestamp plus 4 random bytes, so two uploads in the same second don't collide and ids sort in upload order.
 
 ## Scope
@@ -80,6 +87,7 @@ Uploads must contain pre-built static output. The server never runs `npm install
 | Temp folder + rename | A deployment appears all at once or not at all | A crash during extraction can leave a `.tmp-` folder behind |
 | Keep failed deployments | Honest, debuggable history | History grows without bound |
 | New uploads go live immediately | Simplest "deploy" behaviour | No review step before going live |
+| Path prefix `/s/{name}/` instead of subdomains | Works locally with no DNS or wildcard certificates | All sites share one origin, so one site's scripts could read another's cookies or storage; sites with absolute links (`/style.css`) break |
 | Generic 500 responses | Internal paths and SQL never leak | Clients get less detail; operators rely on logs |
 
 ## With more time
@@ -92,4 +100,6 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - Configurable size and file limits (per site or per plan)
 - An `activate=false` upload option so a deployment can be previewed before going live
 - Request ids in logs and error responses, to trace a failure from the client to the server log
-- Custom domains
+- A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains
+- Single-page-app fallback (serve `index.html` for unknown paths) as a per-site setting
+- Long-lived caching for fingerprinted assets (e.g. `app.3f9a2c.js`)

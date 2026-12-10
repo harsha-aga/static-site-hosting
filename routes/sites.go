@@ -32,6 +32,10 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /sites", a.CreateSite)
 	mux.HandleFunc("GET /sites/{name}", a.GetSite)
 	mux.HandleFunc("POST /sites/{name}/deployments", a.CreateDeployment)
+
+	// Serving the live site. GET patterns also answer HEAD requests.
+	mux.HandleFunc("GET /s/{name}", RedirectToSlash)
+	mux.HandleFunc("GET /s/{name}/{path...}", a.ServeSite)
 }
 
 // CreateSite handles POST /sites with a JSON body {"name": "my-site"}.
