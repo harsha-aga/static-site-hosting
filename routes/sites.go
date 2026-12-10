@@ -32,10 +32,16 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /sites", a.CreateSite)
 	mux.HandleFunc("GET /sites/{name}", a.GetSite)
 	mux.HandleFunc("POST /sites/{name}/deployments", a.CreateDeployment)
+	mux.HandleFunc("GET /sites/{name}/deployments", a.ListDeployments)
+	mux.HandleFunc("POST /sites/{name}/deployments/{id}/activate", a.ActivateDeployment)
 
 	// Serving the live site. GET patterns also answer HEAD requests.
 	mux.HandleFunc("GET /s/{name}", RedirectToSlash)
 	mux.HandleFunc("GET /s/{name}/{path...}", a.ServeSite)
+
+	// Previewing any ready deployment, live or not.
+	mux.HandleFunc("GET /p/{name}/{id}", RedirectToSlash)
+	mux.HandleFunc("GET /p/{name}/{id}/{path...}", a.PreviewDeployment)
 }
 
 // CreateSite handles POST /sites with a JSON body {"name": "my-site"}.
@@ -166,9 +172,14 @@ func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	if err := a.Store.SetActiveDeployment(name, id); err != nil {
-		serverError(w, err)
-		return
+	// ?activate=false uploads without going live, so the deployment can be
+	// checked at its preview URL first and activated later.
+	activate := r.URL.Query().Get("activate") != "false"
+	if activate {
+		if err := a.Store.SetActiveDeployment(name, id); err != nil {
+			serverError(w, err)
+			return
+		}
 	}
 
 	deployment, err := a.Store.GetDeployment(name, id)
@@ -176,7 +187,9 @@ func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, deployment)
+	view := newDeploymentView(*deployment, nil)
+	view.Active = activate
+	writeJSON(w, http.StatusCreated, view)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -1,12 +1,14 @@
 package routes
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeFiles creates files (slash-separated paths) under dir.
@@ -28,7 +30,7 @@ func siteServer(dir string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /site", RedirectToSlash)
 	mux.HandleFunc("GET /site/{path...}", func(w http.ResponseWriter, r *http.Request) {
-		serveFromDir(w, r, dir, r.PathValue("path"))
+		serveFromDir(w, r, dir, r.PathValue("path"), "v1")
 	})
 	return mux
 }
@@ -136,10 +138,71 @@ func TestServeFromDirCannotEscape(t *testing.T) {
 		t.Run(rel, func(t *testing.T) {
 			rr := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/site/x", nil)
-			serveFromDir(rr, req, site, rel) // call directly: the mux would clean ".." itself
+			serveFromDir(rr, req, site, rel, "v1") // call directly: the mux would clean ".." itself
 			if strings.Contains(rr.Body.String(), "TOP SECRET") {
 				t.Fatalf("served a file outside the deployment folder via %q", rel)
 			}
 		})
+	}
+}
+
+// TestServeRollbackIsNotCached reproduces the rollback caching bug: after a
+// browser has cached the newer deployment, switching back to an older one
+// (whose files have older timestamps) must still return the older content,
+// not 304 Not Modified.
+func TestServeRollbackIsNotCached(t *testing.T) {
+	oldDir, newDir := t.TempDir(), t.TempDir()
+	writeFiles(t, oldDir, map[string]string{"index.html": "old version"})
+	writeFiles(t, newDir, map[string]string{"index.html": "new version"})
+	// The old deployment's file is genuinely older, as after a real rollback.
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(oldDir, "index.html"), past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func(dir, version string, header http.Header) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/site/", nil)
+		for k, v := range header {
+			req.Header[k] = v
+		}
+		serveFromDir(rr, req, dir, "", version)
+		return rr
+	}
+
+	// 1. The browser loads the new deployment and remembers its validators.
+	first := serve(newDir, "new", nil)
+	if first.Header().Get("Last-Modified") != "" {
+		t.Errorf("Last-Modified should not be sent; it breaks rollback")
+	}
+	tag := first.Header().Get("ETag")
+	if tag == "" {
+		t.Fatal("expected an ETag")
+	}
+
+	// 2. Same deployment, same ETag: 304 is correct.
+	if rr := serve(newDir, "new", http.Header{"If-None-Match": {tag}}); rr.Code != http.StatusNotModified {
+		t.Errorf("unchanged deployment: status = %d, want 304", rr.Code)
+	}
+
+	// 3. Rolled back: the browser sends both validators from step 1.
+	rr := serve(oldDir, "old", http.Header{
+		"If-None-Match":     {tag},
+		"If-Modified-Since": {time.Now().UTC().Format(http.TimeFormat)},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("after rollback: status = %d, want 200", rr.Code)
+	}
+	if body, _ := io.ReadAll(rr.Body); string(body) != "old version" {
+		t.Errorf("after rollback: body = %q, want old version", body)
+	}
+
+	// 4. A browser that cached a response from before this fix sends only
+	// If-Modified-Since. It must still get the rolled-back content.
+	rr = serve(oldDir, "old", http.Header{
+		"If-Modified-Since": {time.Now().UTC().Format(http.TimeFormat)},
+	})
+	if rr.Code != http.StatusOK {
+		t.Errorf("If-Modified-Since only: status = %d, want 200", rr.Code)
 	}
 }

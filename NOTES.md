@@ -23,8 +23,11 @@ Data lives in two places:
 | --- | --- | --- | --- |
 | POST | `/sites` | Create a site from `{"name": "my-site"}` | 400 invalid name, 409 name taken |
 | GET | `/sites/{name}` | Site details, including the active deployment id | 404 unknown site |
-| POST | `/sites/{name}/deployments` | Upload a zip (multipart field `file`); it goes live on success | 400 bad zip, 404 unknown site, 413 too large |
+| POST | `/sites/{name}/deployments` | Upload a zip (multipart field `file`); it goes live on success, unless `?activate=false` | 400 bad zip, 404 unknown site, 413 too large |
+| GET | `/sites/{name}/deployments` | Deployment history, newest first, each with `active` and `preview_url` | 404 unknown site |
+| POST | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (rollback or promote) | 404 unknown site or deployment, 409 not ready |
 | GET | `/s/{name}/{path}` | Serve the live site in a browser (`/s/{name}` redirects to `/s/{name}/`) | 404 unknown site, no live deployment, or missing file |
+| GET | `/p/{name}/{id}/{path}` | Preview any ready deployment, live or not | 404 unknown or not-ready deployment |
 
 Errors are JSON: `{"error": "..."}`. Server errors (500) are logged in full but return only a generic message, so internal paths or SQL never reach the client.
 
@@ -59,13 +62,19 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Failed uploads stay in the history.** A deployment row is created as `uploading` before extraction and becomes `ready` or `failed`. Keeping failed attempts makes the history honest and debuggable.
 
-**A successful upload goes live immediately.** This is the simplest useful default. Rollback (activating an earlier ready deployment) covers a bad release.
+**A successful upload goes live immediately, unless `?activate=false`.** Going live is the simplest useful default. With `?activate=false` the deployment is stored and viewable at its preview URL but not live, so it can be checked first and promoted with the activate endpoint.
+
+**Rollback is a pointer change.** Every deployment's files stay on disk, and a site only stores which one is live. Activating an older deployment updates that one field, so a rollback is instant and copies no files. Only `ready` deployments of the same site can be activated; the activate endpoint returns 409 for a `failed` one, and the store enforces the same rule in SQL.
+
+**Previews reuse the serving code.** `/p/{name}/{id}/` serves a specific deployment through the same `serveFromDir` as the live site, so it behaves identically. The id comes from the URL, so it is looked up in the database (and must be `ready`) before it is ever used in a folder path. Preview responses carry `X-Robots-Tag: noindex` to keep them out of search engines.
 
 **Sites are served under a path prefix, `/s/{name}/`.** This works on `localhost` with no DNS setup. Because the example sites use relative links (`style.css`, `images/sample1.jpg`), `/s/{name}` without a trailing slash redirects to `/s/{name}/`; otherwise the browser would resolve `style.css` to `/s/style.css` and the page would load unstyled. Subfolders get the same redirect. A real host would use a subdomain per site (`{name}.example.com`), which also isolates each site's cookies and scripts from the others.
 
 **Serving cannot escape the deployment folder.** Files are opened through `os.OpenRoot` (Go 1.24), which confines every lookup to the deployment folder at the OS level, so neither `..` in a path nor a symlink can reach other files. This is defence in depth on top of rejecting symlinks at upload.
 
-**Serving details.** A folder serves its `index.html`; a folder without one returns 404 rather than listing its files. A site's own `404.html` is used for missing pages when present. `http.ServeContent` sets `Content-Type` from the extension and handles HEAD, range requests and `304 Not Modified`. HTML is sent with `Cache-Control: no-cache` so a new deploy or rollback shows up immediately, and every file gets `X-Content-Type-Options: nosniff` so browsers trust the declared type instead of guessing.
+**Serving details.** A folder serves its `index.html`; a folder without one returns 404 rather than listing its files. A site's own `404.html` is used for missing pages when present. `http.ServeContent` sets `Content-Type` from the extension and handles HEAD and range requests. HTML is sent with `Cache-Control: no-cache` so the browser revalidates it on every visit, and every file gets `X-Content-Type-Options: nosniff` so browsers trust the declared type instead of guessing.
+
+**Browser caching is keyed on the deployment, not on file timestamps.** Testing rollback exposed a bug: with `Last-Modified`, the browser asked "changed since 07:53?" after a rollback, and the older deployment's files really were older, so the server answered `304 Not Modified` and the browser kept showing the newer site (with broken images, since its files weren't in the old deployment). The fix sends an `ETag` built from the deployment id and the file path, and no `Last-Modified`. A deployment's files never change after upload, so the ETag changes exactly when a different deployment goes live. `TestServeRollbackIsNotCached` reproduces the bug and guards against it.
 
 **Deployment ids are time-sortable**, e.g. `20261210T150405-a1b2c3d4`: a UTC timestamp plus 4 random bytes, so two uploads in the same second don't collide and ids sort in upload order.
 
@@ -86,7 +95,8 @@ Uploads must contain pre-built static output. The server never runs `npm install
 | Validate every entry, then extract | Bad zips write nothing | The zip's file list is walked twice (negligible) |
 | Temp folder + rename | A deployment appears all at once or not at all | A crash during extraction can leave a `.tmp-` folder behind |
 | Keep failed deployments | Honest, debuggable history | History grows without bound |
-| New uploads go live immediately | Simplest "deploy" behaviour | No review step before going live |
+| New uploads go live by default | Simplest "deploy" behaviour; `?activate=false` + preview covers review | A client must remember the flag to stage a release |
+| Keep every deployment's files | Instant rollback to any version | Disk use grows with every upload until old deployments are cleaned up |
 | Path prefix `/s/{name}/` instead of subdomains | Works locally with no DNS or wildcard certificates | All sites share one origin, so one site's scripts could read another's cookies or storage; sites with absolute links (`/style.css`) break |
 | Generic 500 responses | Internal paths and SQL never leak | Clients get less detail; operators rely on logs |
 
@@ -98,7 +108,6 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - Garbage collection of old deployments, keeping the last N for rollback, and pruning old failed attempts
 - A startup sweep that removes leftover `.tmp-` folders from interrupted uploads
 - Configurable size and file limits (per site or per plan)
-- An `activate=false` upload option so a deployment can be previewed before going live
 - Request ids in logs and error responses, to trace a failure from the client to the server log
 - A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains
 - Single-page-app fallback (serve `index.html` for unknown paths) as a per-site setting

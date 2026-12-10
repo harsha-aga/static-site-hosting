@@ -2,12 +2,15 @@ package routes
 
 import (
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"static-site-hosting/services"
 )
@@ -34,7 +37,7 @@ func (a *API) ServeSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dir := a.Storage.DeploymentDir(name, *site.ActiveDeploymentID)
-	serveFromDir(w, r, dir, r.PathValue("path"))
+	serveFromDir(w, r, dir, r.PathValue("path"), *site.ActiveDeploymentID)
 }
 
 // RedirectToSlash handles GET /s/{name} (no trailing slash) by redirecting to /s/{name}/.
@@ -50,12 +53,13 @@ func RedirectToSlash(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusMovedPermanently)
 }
 
-// serveFromDir serves one file of a deployment folder.
+// serveFromDir serves one file of a deployment folder. version is the
+// deployment id; it goes into the ETag so browser caches are per deployment.
 //
 // os.OpenRoot confines every file access to dir: even a path with ".." or a
 // symlink cannot reach a file outside it. This is enforced by the OS-level
 // lookup, not just by string checks.
-func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel string) {
+func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel, version string) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		log.Printf("opening deployment folder %s: %v", dir, err)
@@ -101,9 +105,29 @@ func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel string) {
 	defer f.Close()
 
 	setFileHeaders(w, name)
-	// ServeContent sets Content-Type from the file extension and handles
-	// HEAD, Range requests and If-Modified-Since (304 Not Modified).
-	http.ServeContent(w, r, name, info.ModTime(), f)
+
+	// Caching is keyed on the deployment, not on file timestamps.
+	//
+	// A timestamp check ("changed since 07:53?") breaks rollback: the older
+	// deployment's files really are older, so the server would answer
+	// 304 Not Modified and the browser would keep showing the newer site.
+	// An ETag built from the deployment id and the file path changes whenever
+	// a different deployment is live, and a deployment's files never change
+	// after upload, so it is always correct.
+	w.Header().Set("ETag", etag(version, name))
+
+	// ServeContent sets Content-Type from the file extension and handles HEAD,
+	// Range requests and If-None-Match (304 when the ETag still matches).
+	// A zero time disables Last-Modified and If-Modified-Since on purpose.
+	http.ServeContent(w, r, name, time.Time{}, f)
+}
+
+// etag identifies one file of one deployment, e.g. "20261210T150405-a1b2c3d4-9f3c...".
+// The path is hashed so the tag never contains characters an ETag can't hold.
+func etag(version, name string) string {
+	h := fnv.New64a()
+	h.Write([]byte(name))
+	return fmt.Sprintf(`"%s-%x"`, version, h.Sum64())
 }
 
 // serveNotFound returns 404, using the site's own 404.html if it shipped one.
