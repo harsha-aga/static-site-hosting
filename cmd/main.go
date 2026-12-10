@@ -10,27 +10,31 @@ import (
 
 	"static-site-hosting/middleware"
 	"static-site-hosting/routes"
+	"static-site-hosting/services"
 )
 
 func main() {
-	// Setup and connect to the database
-	err := os.Remove("./db/database.db")
-	if err != nil && !os.IsNotExist(err) {
-		log.Fatalf("Error removing database file: %v", err)
+	// Setup and connect to the database.
+	// The starter deleted the database on every start. It is now kept, because the
+	// site files on disk also persist and a hosting platform should survive restarts.
+	if err := os.MkdirAll("./db", 0o755); err != nil {
+		log.Fatalf("Error creating db folder: %v", err)
 	}
 
-	db, err := sql.Open("sqlite3", "./db/database.db")
+	// _foreign_keys=on makes SQLite enforce deployments.site_name REFERENCES sites(name).
+	db, err := sql.Open("sqlite3", "./db/database.db?_foreign_keys=on")
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	defer db.Close()
 
-	// Create a sample table for demonstration purposes
-	_, err = db.Exec("CREATE TABLE IF NOT EXISTS example (id INTEGER PRIMARY KEY, name TEXT)")
+	// Create the sites and deployments tables if they don't exist yet.
+	store, err := services.NewStore(db)
 	if err != nil {
-		log.Fatalf("Error creating table: %v", err)
+		log.Fatalf("Error setting up database: %v", err)
 	}
+	_ = store // used by the upload and serving routes in Step 2
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
