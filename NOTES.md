@@ -48,7 +48,13 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Only valid deployments can go live.** `SetActiveDeployment` updates the site only if the deployment belongs to that site and has status `ready`. A failed upload, or another site's deployment, can never be made live, including through a rollback request.
 
-**Foreign keys are enforced.** SQLite ignores `REFERENCES` constraints unless `_foreign_keys=on` is set on the connection, so a deployment can't point at a site that doesn't exist.
+**One function opens the database, for the server and the tests.** `services.OpenDB` applies three SQLite settings, and `services/db_test.go` asks SQLite directly that each is really on:
+
+- **Foreign keys on.** SQLite ignores `REFERENCES` constraints unless enabled, so without it a deployment could point at a site that doesn't exist.
+- **A 5-second busy timeout.** SQLite allows one write at a time. With the timeout, concurrent uploads and rollbacks wait their turn instead of failing with `database is locked`. The driver already defaults to 5 seconds; I state it explicitly so the app doesn't silently depend on a driver default.
+- **WAL journal mode.** Page views can read while an upload is writing, instead of waiting for it.
+
+**Concurrency was tested, not assumed.** `routes/concurrency_test.go` fires 20 simultaneous requests at once: uploads mixed with page views, the same site name created 20 times, and rapid promote/rollback switches. Run with Go's race detector (`go test -race`), every request succeeds, exactly one site is created (the rest get 409), and exactly one deployment ends up live. These tests passed before the explicit database settings were added, which showed the driver's default timeout was already preventing lock errors; the settings make that guarantee explicit.
 
 **Site names are restricted** to lowercase letters, digits and hyphens (1–63 characters). Site names become folder names and URL segments, so this rules out `/`, `..` and other path tricks at the boundary.
 
@@ -80,12 +86,14 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 ## Testing
 
-Run everything with `go test ./...`.
+Run everything with `go test ./...`, or `go test -race ./...` to also check for unsafe concurrent memory access.
 
 | File | What it covers |
 | --- | --- |
 | `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
 | `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
+| `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
+| `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
 
 The API tests use the real router, database and storage in a temp folder, so they exercise the same code paths as the manual `curl` checks.

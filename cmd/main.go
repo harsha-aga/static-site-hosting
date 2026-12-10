@@ -1,12 +1,8 @@
 package main
 
 import (
-	"database/sql"
 	"log"
 	"net/http"
-	"os"
-
-	_ "github.com/mattn/go-sqlite3"
 
 	"static-site-hosting/middleware"
 	"static-site-hosting/routes"
@@ -17,14 +13,11 @@ func main() {
 	// Setup and connect to the database.
 	// The starter deleted the database on every start. It is now kept, because the
 	// site files on disk also persist and a hosting platform should survive restarts.
-	if err := os.MkdirAll("./db", 0o755); err != nil {
-		log.Fatalf("Error creating db folder: %v", err)
-	}
-
-	// _foreign_keys=on makes SQLite enforce deployments.site_name REFERENCES sites(name).
-	db, err := sql.Open("sqlite3", "./db/database.db?_foreign_keys=on")
+	// OpenDB creates the db folder if needed and applies the SQLite settings
+	// (foreign keys, busy timeout, WAL); the tests use the same function.
+	db, err := services.OpenDB("./db/database.db")
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Error opening database: %v", err)
 	}
 
 	defer db.Close()

@@ -2,7 +2,6 @@ package routes
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -11,8 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	_ "github.com/mattn/go-sqlite3"
 
 	"static-site-hosting/models"
 	"static-site-hosting/services"
@@ -33,7 +30,8 @@ func newTestServer(t *testing.T) (http.Handler, *API) {
 	t.Helper()
 	dir := t.TempDir()
 
-	db, err := sql.Open("sqlite3", filepath.Join(dir, "test.db")+"?_foreign_keys=on")
+	// Same database settings as the real server.
+	db, err := services.OpenDB(filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
