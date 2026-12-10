@@ -34,10 +34,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error setting up database: %v", err)
 	}
-	_ = store // used by the upload and serving routes in Step 2
+	// Deployment files live on disk at ./data/{site}/{deploymentID}/.
+	storage := services.NewStorage("./data")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
+	routes.NewAPI(store, storage).Register(mux)
 
 	wrappedMux := middleware.LoggingMiddleware(mux)
 

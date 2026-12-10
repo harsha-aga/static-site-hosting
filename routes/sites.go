@@ -1,0 +1,195 @@
+package routes
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+
+	"static-site-hosting/services"
+)
+
+// DefaultMaxUploadBytes caps the size of an uploaded zip (compressed).
+// The uncompressed size is capped separately by services.Storage.
+const DefaultMaxUploadBytes = 50 << 20 // 50 MB
+
+// API holds what the site and deployment handlers need.
+type API struct {
+	Store          *services.Store
+	Storage        *services.Storage
+	MaxUploadBytes int64
+}
+
+func NewAPI(store *services.Store, storage *services.Storage) *API {
+	return &API{Store: store, Storage: storage, MaxUploadBytes: DefaultMaxUploadBytes}
+}
+
+// Register adds the API routes to the mux.
+// Go 1.22+ patterns match on method and capture {name} for r.PathValue.
+func (a *API) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /sites", a.CreateSite)
+	mux.HandleFunc("GET /sites/{name}", a.GetSite)
+	mux.HandleFunc("POST /sites/{name}/deployments", a.CreateDeployment)
+}
+
+// CreateSite handles POST /sites with a JSON body {"name": "my-site"}.
+func (a *API) CreateSite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // a site name never needs more than 1 MB
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, `expected a JSON body like {"name": "my-site"}`)
+		return
+	}
+	if !services.ValidSiteName(req.Name) {
+		writeError(w, http.StatusBadRequest, "site name must be 1-63 characters: lowercase letters, digits and hyphens")
+		return
+	}
+
+	site, err := a.Store.CreateSite(req.Name)
+	if errors.Is(err, services.ErrAlreadyExists) {
+		writeError(w, http.StatusConflict, "a site with this name already exists")
+		return
+	}
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, site)
+}
+
+// GetSite handles GET /sites/{name}.
+func (a *API) GetSite(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !services.ValidSiteName(name) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	site, err := a.Store.GetSite(name)
+	if errors.Is(err, services.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, site)
+}
+
+// CreateDeployment handles POST /sites/{name}/deployments with a multipart
+// form field "file" holding the zip. A successful upload goes live right away.
+//
+// Order of work: check the site exists, save the upload to a temp file,
+// record the deployment as "uploading", extract it, then mark it "ready"
+// and make it the active deployment. If extraction fails the deployment is
+// kept as "failed", so the history shows the attempt.
+func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !services.ValidSiteName(name) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if _, err := a.Store.GetSite(name); err != nil {
+		if errors.Is(err, services.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "site not found")
+			return
+		}
+		serverError(w, err)
+		return
+	}
+
+	// Stop reading once the upload passes the limit, instead of filling the disk.
+	r.Body = http.MaxBytesReader(w, r.Body, a.MaxUploadBytes)
+	upload, _, err := r.FormFile("file")
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload is larger than the size limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, `expected a multipart form with the zip in a "file" field`)
+		return
+	}
+	defer upload.Close()
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+
+	// The zip reader needs random access, so copy the upload to a temp file.
+	tmp, err := os.CreateTemp("", "upload-*.zip")
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, upload); err != nil {
+		tmp.Close()
+		serverError(w, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		serverError(w, err)
+		return
+	}
+
+	id := services.NewDeploymentID()
+	if _, err := a.Store.CreateDeployment(name, id); err != nil {
+		serverError(w, err)
+		return
+	}
+
+	result, err := a.Storage.Extract(tmp.Name(), name, id)
+	if err != nil {
+		if markErr := a.Store.MarkDeploymentFailed(id); markErr != nil {
+			log.Printf("marking deployment %s failed: %v", id, markErr)
+		}
+		if errors.Is(err, services.ErrInvalidBundle) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":         err.Error(),
+				"deployment_id": id,
+			})
+			return
+		}
+		serverError(w, err)
+		return
+	}
+
+	if err := a.Store.MarkDeploymentReady(id, result.FileCount, result.SizeBytes); err != nil {
+		serverError(w, err)
+		return
+	}
+	if err := a.Store.SetActiveDeployment(name, id); err != nil {
+		serverError(w, err)
+		return
+	}
+
+	deployment, err := a.Store.GetDeployment(name, id)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, deployment)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("writing JSON response: %v", err)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// serverError logs the real cause but tells the client only that something
+// went wrong, so internal details (paths, SQL) never leak in responses.
+func serverError(w http.ResponseWriter, err error) {
+	log.Printf("internal error: %v", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
