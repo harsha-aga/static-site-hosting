@@ -40,6 +40,14 @@ Options:
 
 For example, `go run ./cmd/main.go -addr :9090` runs on port 9090.
 
+Each request is logged when it finishes, with its status, duration, size and a request id:
+
+```
+2026/12/10 13:47:39 GET /s/demo/ 200 412µs 780B id=3f9a2c1d
+```
+
+The same id is returned in the `X-Request-ID` response header, so a request seen in a browser or `curl -i` can be matched to its log line.
+
 Data is stored locally and persists across restarts:
 
 - `db/database.db`: sites and deployments (SQLite)
@@ -152,7 +160,7 @@ services/storage.go      Safe zip extraction to disk
 routes/sites.go          Site and upload endpoints
 routes/deployments.go    History, activate (rollback) and preview endpoints
 routes/serve.go          Serving deployment files to the browser
-middleware/              Request logging
+middleware/              Request logging with status, duration and request ids
 examples/                Example site bundles
 ```
 

@@ -86,6 +86,8 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **The server has timeouts and shuts down gracefully.** A bare `http.ListenAndServe` has no timeouts, so a client that sends its request headers a byte at a time can hold a connection open forever ("Slowloris"), and enough of them exhaust the server. `main.go` sets `ReadHeaderTimeout` (10 s), generous `ReadTimeout`/`WriteTimeout` (5 min, since uploads can be up to 50 MB on a slow link) and an `IdleTimeout`. On Ctrl+C or `SIGTERM` the server stops accepting connections, lets in-flight requests such as uploads finish (up to 30 s), then closes the database. `cmd/main_test.go` checks both over real TCP connections.
 
+**Every request is logged with its outcome and an id.** One line per request after it finishes: method, path, status, duration, response size and a short random request id, e.g. `GET /s/demo/ 200 1.2ms 780B id=3f9a2c1d`. The id is also returned in an `X-Request-ID` header, so a failing request a user reports can be found in the logs. Capturing the status needs a small wrapper around `http.ResponseWriter`; it implements `Unwrap` so features like flushing still reach the real writer.
+
 **Configuration via flags.** `-addr`, `-db` and `-data` override the defaults (`:8080`, `./db/database.db`, `./data`), so the server can run on another port or against other folders without code changes. The tests use this to run real servers on random ports with temp folders.
 
 **Deployment ids are time-sortable**, e.g. `20261210T150405-a1b2c3d4`: a UTC timestamp plus 4 random bytes, so two uploads in the same second don't collide and ids sort in upload order.
@@ -98,6 +100,7 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 | --- | --- |
 | `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
 | `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
+| `middleware/logging_middleware_test.go` | Each log line has the right status and size (including the implicit 200), every response gets a distinct `X-Request-ID` that appears in its log line, and flushing still works through the wrapper |
 | `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
 | `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
@@ -135,7 +138,7 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - An optional sandboxed build step for projects that need compiling
 - Garbage collection of old deployments, keeping the last N for rollback, and pruning old failed attempts
 - Configurable size and file limits (per site or per plan)
-- Request ids in logs and error responses, to trace a failure from the client to the server log
+- Request ids inside JSON error bodies, and structured (JSON) logs for a log aggregator
 - A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains
 - Single-page-app fallback (serve `index.html` for unknown paths) as a per-site setting
 - Long-lived caching for fingerprinted assets (e.g. `app.3f9a2c.js`)
