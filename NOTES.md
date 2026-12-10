@@ -66,6 +66,8 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Deploys are atomic.** Files are extracted into a hidden `data/{site}/.tmp-{id}/` folder and moved into place with a single `os.Rename` only when everything succeeded. On any failure the temp folder is deleted, so a half-written deployment never exists at its real path.
 
+**Interrupted uploads are cleaned up on startup.** If the server crashes or is killed mid-upload, it leaves a half-written `.tmp-{id}` folder and a deployment stuck at `uploading`. Before accepting requests, the server deletes leftover temp folders and marks `uploading` deployments as `failed`. This is safe only at startup, when no upload can be running, which is why it isn't done while serving.
+
 **Failed uploads stay in the history.** A deployment row is created as `uploading` before extraction and becomes `ready` or `failed`. Keeping failed attempts makes the history honest and debuggable.
 
 **A successful upload goes live immediately, unless `?activate=false`.** Going live is the simplest useful default. With `?activate=false` the deployment is stored and viewable at its preview URL but not live, so it can be checked first and promoted with the activate endpoint.
@@ -96,7 +98,8 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 | --- | --- |
 | `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
 | `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
-| `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, and a bad address fails fast |
+| `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
+| `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
 | `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
@@ -118,7 +121,7 @@ Uploads must contain pre-built static output. The server never runs `npm install
 | Strip a single wrapper folder | Zips made by compressing a folder just work | A site that intentionally lives in one folder is flattened |
 | Fixed limits (50 MB upload, 100 MB unzipped, 1,000 files) | Protects disk and memory from huge uploads and zip bombs | Large legitimate sites are refused; limits are not configurable |
 | Validate every entry, then extract | Bad zips write nothing | The zip's file list is walked twice (negligible) |
-| Temp folder + rename | A deployment appears all at once or not at all | A crash during extraction can leave a `.tmp-` folder behind |
+| Temp folder + rename | A deployment appears all at once or not at all | A crash mid-upload leaves a `.tmp-` folder until the next startup cleans it up |
 | Keep failed deployments | Honest, debuggable history | History grows without bound |
 | New uploads go live by default | Simplest "deploy" behaviour; `?activate=false` + preview covers review | A client must remember the flag to stage a release |
 | Keep every deployment's files | Instant rollback to any version | Disk use grows with every upload until old deployments are cleaned up |
@@ -131,7 +134,6 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - Authentication and per-site API keys
 - An optional sandboxed build step for projects that need compiling
 - Garbage collection of old deployments, keeping the last N for rollback, and pruning old failed attempts
-- A startup sweep that removes leftover `.tmp-` folders from interrupted uploads
 - Configurable size and file limits (per site or per plan)
 - Request ids in logs and error responses, to trace a failure from the client to the server log
 - A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains

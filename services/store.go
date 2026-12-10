@@ -128,6 +128,20 @@ func (s *Store) MarkDeploymentFailed(id string) error {
 	return err
 }
 
+// FailInterruptedUploads marks every deployment still "uploading" as "failed"
+// and returns how many it changed. Call it only at startup, before the server
+// accepts requests: then no upload can really be in progress, so any
+// "uploading" row was left behind by a crash or a kill mid-upload.
+func (s *Store) FailInterruptedUploads() (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE deployments SET status = ? WHERE status = ?`,
+		models.StatusFailed, models.StatusUploading)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // GetDeployment returns one deployment of a site, or ErrNotFound.
 func (s *Store) GetDeployment(siteName, id string) (*models.Deployment, error) {
 	var d models.Deployment

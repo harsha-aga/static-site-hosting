@@ -36,6 +36,38 @@ func (s *Storage) DeploymentDir(site, id string) string {
 	return filepath.Join(s.Root, site, id)
 }
 
+// RemoveTempDirs deletes leftover ".tmp-" folders from uploads that were
+// interrupted mid-extraction, and returns how many it removed. Like
+// Store.FailInterruptedUploads, call it only at startup.
+func (s *Storage) RemoveTempDirs() (int, error) {
+	sites, err := os.ReadDir(s.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil // nothing uploaded yet
+	}
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, site := range sites {
+		if !site.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(s.Root, site.Name()))
+		if err != nil {
+			return removed, err
+		}
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), ".tmp-") {
+				if err := os.RemoveAll(filepath.Join(s.Root, site.Name(), e.Name())); err != nil {
+					return removed, err
+				}
+				removed++
+			}
+		}
+	}
+	return removed, nil
+}
+
 // ExtractResult describes what was written for a deployment.
 type ExtractResult struct {
 	FileCount int

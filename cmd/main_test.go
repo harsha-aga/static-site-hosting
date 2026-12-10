@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"static-site-hosting/services"
 )
 
 // These tests start the real server with run(), on a random port, and talk to
@@ -223,5 +225,49 @@ func TestBadAddressFailsFast(t *testing.T) {
 	cfg.Addr = "not-an-address"
 	if err := run(context.Background(), cfg, nil); err == nil {
 		t.Fatal("run started with an invalid address")
+	}
+}
+
+// TestStartupRecoversInterruptedUploads fakes the state a crash mid-upload
+// leaves behind (a deployment stuck at "uploading" and a half-written temp
+// folder), starts the server, and checks both are cleaned up.
+func TestStartupRecoversInterruptedUploads(t *testing.T) {
+	cfg := testConfig(t)
+
+	// Leftovers from the "crash".
+	db, err := services.OpenDB(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := services.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateSite("demo"); err != nil {
+		t.Fatal(err)
+	}
+	id := services.NewDeploymentID()
+	if _, err := store.CreateDeployment("demo", id); err != nil { // status: uploading
+		t.Fatal(err)
+	}
+	db.Close()
+	tmpDir := filepath.Join(cfg.DataDir, "demo", ".tmp-"+id)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "index.html"), []byte("half"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := start(t, cfg)
+	defer s.stop(t)
+
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Error("temp folder from the interrupted upload is still on disk")
+	}
+	resp, err := http.Get(s.URL + "/sites/demo/deployments")
+	history := mustStatus(t, resp, err, http.StatusOK)
+	if !strings.Contains(history, `"status":"failed"`) || strings.Contains(history, `"status":"uploading"`) {
+		t.Errorf("interrupted deployment not marked failed: %s", history)
 	}
 }

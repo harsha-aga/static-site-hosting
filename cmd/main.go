@@ -90,6 +90,12 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	}
 	storage := services.NewStorage(cfg.DataDir)
 
+	// Recover from a previous crash before accepting requests: no upload can
+	// be running yet, so leftovers are from uploads that were interrupted.
+	if err := recoverInterruptedUploads(store, storage); err != nil {
+		return fmt.Errorf("recovering interrupted uploads: %w", err)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
 	routes.NewAPI(store, storage).Register(mux)
@@ -133,5 +139,23 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 		return err
 	}
 	log.Println("Server stopped")
+	return nil
+}
+
+// recoverInterruptedUploads marks deployments stuck at "uploading" as failed
+// and deletes half-written temp folders, so the history is honest and no
+// partial files are left on disk.
+func recoverInterruptedUploads(store *services.Store, storage *services.Storage) error {
+	failed, err := store.FailInterruptedUploads()
+	if err != nil {
+		return err
+	}
+	removed, err := storage.RemoveTempDirs()
+	if err != nil {
+		return err
+	}
+	if failed > 0 || removed > 0 {
+		log.Printf("Recovered from interrupted uploads: %d marked failed, %d temp folders removed", failed, removed)
+	}
 	return nil
 }
