@@ -78,6 +78,18 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Deployment ids are time-sortable**, e.g. `20261210T150405-a1b2c3d4`: a UTC timestamp plus 4 random bytes, so two uploads in the same second don't collide and ids sort in upload order.
 
+## Testing
+
+Run everything with `go test ./...`.
+
+| File | What it covers |
+| --- | --- |
+| `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
+| `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
+| `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
+
+The API tests use the real router, database and storage in a temp folder, so they exercise the same code paths as the manual `curl` checks.
+
 ## Scope
 
 Uploads must contain pre-built static output. The server never runs `npm install` or any other user code.

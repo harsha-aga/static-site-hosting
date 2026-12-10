@@ -1,0 +1,266 @@
+package routes
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	_ "github.com/mattn/go-sqlite3"
+
+	"static-site-hosting/models"
+	"static-site-hosting/services"
+)
+
+// These tests drive the real HTTP routes end to end: a real SQLite database
+// file and real storage folder (both in a temp dir), the real mux, and the
+// example bundles from /examples. Only the network is skipped: requests go
+// straight to the handler through httptest.
+
+const (
+	simpleZip  = "../examples/simple-bundle.zip"
+	complexZip = "../examples/complex-bundle.zip"
+)
+
+// newTestServer builds the full API on a fresh database and storage folder.
+func newTestServer(t *testing.T) (http.Handler, *API) {
+	t.Helper()
+	dir := t.TempDir()
+
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "test.db")+"?_foreign_keys=on")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	store, err := services.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(store, services.NewStorage(filepath.Join(dir, "data")))
+	mux := http.NewServeMux()
+	api.Register(mux)
+	return mux, api
+}
+
+func do(h http.Handler, method, url, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, url, strings.NewReader(body))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+// uploadBytes posts data as the multipart field "file", like `curl -F file=@...`.
+func uploadBytes(t *testing.T, h http.Handler, url string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "bundle.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, url, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func uploadFile(t *testing.T, h http.Handler, url, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uploadBytes(t, h, url, data)
+}
+
+func expectStatus(t *testing.T, rr *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rr.Code != want {
+		t.Fatalf("status = %d, want %d; body: %s", rr.Code, want, rr.Body.String())
+	}
+}
+
+func decode[T any](t *testing.T, rr *httptest.ResponseRecorder) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(rr.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decoding %s: %v", rr.Body.String(), err)
+	}
+	return v
+}
+
+func createSite(t *testing.T, h http.Handler, name string) {
+	t.Helper()
+	expectStatus(t, do(h, http.MethodPost, "/sites", `{"name":"`+name+`"}`), http.StatusCreated)
+}
+
+// deploy uploads a bundle and returns the new deployment.
+func deploy(t *testing.T, h http.Handler, url, zip string) deploymentView {
+	t.Helper()
+	rr := uploadFile(t, h, url, zip)
+	expectStatus(t, rr, http.StatusCreated)
+	return decode[deploymentView](t, rr)
+}
+
+func expectPage(t *testing.T, h http.Handler, url, contains string) {
+	t.Helper()
+	rr := do(h, http.MethodGet, url, "")
+	expectStatus(t, rr, http.StatusOK)
+	if !strings.Contains(rr.Body.String(), contains) {
+		t.Fatalf("GET %s: body does not contain %q", url, contains)
+	}
+}
+
+func TestCreateSite(t *testing.T) {
+	h, _ := newTestServer(t)
+
+	rr := do(h, http.MethodPost, "/sites", `{"name":"demo"}`)
+	expectStatus(t, rr, http.StatusCreated)
+	site := decode[models.Site](t, rr)
+	if site.Name != "demo" || site.ActiveDeploymentID != nil {
+		t.Errorf("got %+v, want name demo and no active deployment", site)
+	}
+
+	expectStatus(t, do(h, http.MethodPost, "/sites", `{"name":"demo"}`), http.StatusConflict)
+	expectStatus(t, do(h, http.MethodPost, "/sites", `{"name":"Bad Name!"}`), http.StatusBadRequest)
+	expectStatus(t, do(h, http.MethodPost, "/sites", `{"name":"../etc"}`), http.StatusBadRequest)
+	expectStatus(t, do(h, http.MethodPost, "/sites", `not json`), http.StatusBadRequest)
+
+	expectStatus(t, do(h, http.MethodGet, "/sites/demo", ""), http.StatusOK)
+	expectStatus(t, do(h, http.MethodGet, "/sites/missing", ""), http.StatusNotFound)
+}
+
+func TestUploadAndServe(t *testing.T) {
+	h, _ := newTestServer(t)
+	createSite(t, h, "demo")
+
+	d := deploy(t, h, "/sites/demo/deployments", simpleZip)
+	if d.Status != models.StatusReady || d.FileCount != 4 || !d.Active {
+		t.Fatalf("got %+v, want ready, 4 files, active", d)
+	}
+
+	// The site record now points at the new deployment.
+	site := decode[models.Site](t, do(h, http.MethodGet, "/sites/demo", ""))
+	if site.ActiveDeploymentID == nil || *site.ActiveDeploymentID != d.ID {
+		t.Errorf("active deployment = %v, want %s", site.ActiveDeploymentID, d.ID)
+	}
+
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+	expectPage(t, h, "/s/demo/style.css", "box-sizing")
+
+	rr := do(h, http.MethodGet, "/s/demo", "")
+	expectStatus(t, rr, http.StatusMovedPermanently)
+	if loc := rr.Header().Get("Location"); loc != "/s/demo/" {
+		t.Errorf("redirect Location = %q, want /s/demo/", loc)
+	}
+
+	expectStatus(t, do(h, http.MethodGet, "/s/demo/missing.html", ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodGet, "/s/nope/", ""), http.StatusNotFound)
+}
+
+func TestUploadErrors(t *testing.T) {
+	h, api := newTestServer(t)
+	createSite(t, h, "demo")
+
+	// Unknown site.
+	expectStatus(t, uploadFile(t, h, "/sites/nope/deployments", simpleZip), http.StatusNotFound)
+
+	// No "file" field.
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments", ""), http.StatusBadRequest)
+
+	// Not a zip: rejected, but recorded as a failed deployment.
+	rr := uploadBytes(t, h, "/sites/demo/deployments", []byte("hello, not a zip"))
+	expectStatus(t, rr, http.StatusBadRequest)
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if len(history) != 1 || history[0].Status != models.StatusFailed || history[0].PreviewURL != "" {
+		t.Errorf("history = %+v, want one failed deployment without a preview", history)
+	}
+
+	// A failed upload never goes live.
+	expectStatus(t, do(h, http.MethodGet, "/s/demo/", ""), http.StatusNotFound)
+
+	// Over the upload size limit.
+	api.MaxUploadBytes = 1000
+	expectStatus(t, uploadFile(t, h, "/sites/demo/deployments", simpleZip), http.StatusRequestEntityTooLarge)
+}
+
+// TestRollbackAndPreview walks the full release flow from the manual test:
+// deploy v1, upload v2 without going live, preview it, promote it, roll back,
+// and refuse to activate a failed deployment.
+func TestRollbackAndPreview(t *testing.T) {
+	h, _ := newTestServer(t)
+	createSite(t, h, "demo")
+
+	v1 := deploy(t, h, "/sites/demo/deployments", simpleZip)
+	bad := uploadBytes(t, h, "/sites/demo/deployments", []byte("not a zip"))
+	expectStatus(t, bad, http.StatusBadRequest)
+	badID := decode[map[string]string](t, bad)["deployment_id"]
+	v2 := deploy(t, h, "/sites/demo/deployments?activate=false", complexZip)
+
+	if v2.Active {
+		t.Fatal("v2 uploaded with ?activate=false should not be active")
+	}
+
+	// v1 stays live while v2 can be previewed.
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+	expectPage(t, h, v2.PreviewURL, "Acme Creative")
+	expectPage(t, h, v2.PreviewURL+"images/sample1.jpg", "")
+
+	// History: newest first, only v1 active, the failed one has no preview.
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if len(history) != 3 {
+		t.Fatalf("history has %d entries, want 3", len(history))
+	}
+	wantIDs := []string{v2.ID, badID, v1.ID}
+	wantActive := []bool{false, false, true}
+	for i, d := range history {
+		if d.ID != wantIDs[i] || d.Active != wantActive[i] {
+			t.Errorf("history[%d] = %s active=%v, want %s active=%v", i, d.ID, d.Active, wantIDs[i], wantActive[i])
+		}
+	}
+
+	// Promote v2.
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+v2.ID+"/activate", ""), http.StatusOK)
+	expectPage(t, h, "/s/demo/", "Acme Creative")
+
+	// Roll back to v1.
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+v1.ID+"/activate", ""), http.StatusOK)
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+
+	// A failed deployment can't be activated or previewed; unknown ids are 404.
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+badID+"/activate", ""), http.StatusConflict)
+	expectStatus(t, do(h, http.MethodGet, "/p/demo/"+badID+"/", ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/nope/activate", ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodGet, "/p/demo/nope/", ""), http.StatusNotFound)
+
+	// v1 is still live after the refused activation.
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+}
+
+// TestDeploymentsAreScopedToTheirSite checks one site can't activate or
+// preview another site's deployment by putting its id in the URL.
+func TestDeploymentsAreScopedToTheirSite(t *testing.T) {
+	h, _ := newTestServer(t)
+	createSite(t, h, "alpha")
+	createSite(t, h, "beta")
+	a := deploy(t, h, "/sites/alpha/deployments", simpleZip)
+	deploy(t, h, "/sites/beta/deployments", complexZip)
+
+	expectStatus(t, do(h, http.MethodPost, "/sites/beta/deployments/"+a.ID+"/activate", ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodGet, "/p/beta/"+a.ID+"/", ""), http.StatusNotFound)
+	expectPage(t, h, "/s/beta/", "Acme Creative")
+}
