@@ -1,5 +1,7 @@
 # Static Site Hosting API
 
+[![CI](https://github.com/harsha-aga/static-site-hosting/actions/workflows/ci.yml/badge.svg)](https://github.com/harsha-aga/static-site-hosting/actions/workflows/ci.yml)
+
 A Go backend that hosts static websites. Upload a zip of pre-built HTML, CSS and JavaScript, and the server stores it as a deployment and serves it in the browser. Every upload is kept, so you can preview a version before it goes live and roll back instantly.
 
 Built for the BigCommerce coding assignment; the original brief is in [ASSIGNMENT.md](ASSIGNMENT.md). Design decisions and trade-offs are in [NOTES.md](NOTES.md).
@@ -61,7 +63,7 @@ To start from a clean slate, stop the server and run `rm -rf data db/database.db
 go test ./...
 ```
 
-Add `-race` to also check for unsafe concurrent memory access. The tests cover safe extraction, serving, the HTTP API end to end on a real SQLite database, concurrent requests, and the real server over TCP (restarts, graceful shutdown and slow clients). See [NOTES.md](NOTES.md#testing) for what each test file checks.
+Add `-race` to also check for unsafe concurrent memory access. GitHub Actions runs formatting checks, `go vet` and the full test suite with `-race` on every push (see the badge above). The tests cover safe extraction, serving, the HTTP API end to end on a real SQLite database, concurrent requests, and the real server over TCP (restarts, graceful shutdown and slow clients). See [NOTES.md](NOTES.md#testing) for what each test file checks.
 
 ## Quick start
 

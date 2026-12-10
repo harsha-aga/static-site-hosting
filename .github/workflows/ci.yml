@@ -1,0 +1,35 @@
+# Runs on every push to main and on every pull request, on a fresh Linux
+# machine: proves the project builds and passes its tests outside a laptop.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Installs the Go version named in go.mod, so CI and local builds match.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      # -race needs cgo, which the SQLite driver uses anyway; gcc is preinstalled.
+      - name: Test with the race detector
+        run: go test -race -count=1 ./...

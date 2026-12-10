@@ -109,6 +109,8 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 
 The API tests use the real router, database and storage in a temp folder, so they exercise the same code paths as the manual `curl` checks.
 
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request on a fresh Ubuntu machine: it checks `gofmt`, runs `go vet`, and runs every test with the race detector, using the Go version from `go.mod`. This proves the project builds and passes outside my machine, on Linux as well as macOS.
+
 ## Scope
 
 Uploads must contain pre-built static output. The server never runs `npm install` or any other user code.
