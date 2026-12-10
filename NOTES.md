@@ -82,6 +82,10 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Browser caching is keyed on the deployment, not on file timestamps.** Testing rollback exposed a bug: with `Last-Modified`, the browser asked "changed since 07:53?" after a rollback, and the older deployment's files really were older, so the server answered `304 Not Modified` and the browser kept showing the newer site (with broken images, since its files weren't in the old deployment). The fix sends an `ETag` built from the deployment id and the file path, and no `Last-Modified`. A deployment's files never change after upload, so the ETag changes exactly when a different deployment goes live. `TestServeRollbackIsNotCached` reproduces the bug and guards against it.
 
+**The server has timeouts and shuts down gracefully.** A bare `http.ListenAndServe` has no timeouts, so a client that sends its request headers a byte at a time can hold a connection open forever ("Slowloris"), and enough of them exhaust the server. `main.go` sets `ReadHeaderTimeout` (10 s), generous `ReadTimeout`/`WriteTimeout` (5 min, since uploads can be up to 50 MB on a slow link) and an `IdleTimeout`. On Ctrl+C or `SIGTERM` the server stops accepting connections, lets in-flight requests such as uploads finish (up to 30 s), then closes the database. `cmd/main_test.go` checks both over real TCP connections.
+
+**Configuration via flags.** `-addr`, `-db` and `-data` override the defaults (`:8080`, `./db/database.db`, `./data`), so the server can run on another port or against other folders without code changes. The tests use this to run real servers on random ports with temp folders.
+
 **Deployment ids are time-sortable**, e.g. `20261210T150405-a1b2c3d4`: a UTC timestamp plus 4 random bytes, so two uploads in the same second don't collide and ids sort in upload order.
 
 ## Testing
@@ -92,6 +96,7 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 | --- | --- |
 | `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
 | `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
+| `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, and a bad address fails fast |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
 | `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |

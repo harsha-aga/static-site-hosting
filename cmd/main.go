@@ -1,41 +1,137 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"static-site-hosting/middleware"
 	"static-site-hosting/routes"
 	"static-site-hosting/services"
 )
 
+// config holds everything the server needs. Tests build their own, with temp
+// folders and a random port, and run the exact same code as production.
+type config struct {
+	Addr    string // address to listen on, e.g. ":8080"
+	DBPath  string // SQLite database file
+	DataDir string // folder holding each deployment's files
+
+	// ReadHeaderTimeout closes connections that send their request headers too
+	// slowly. Without it, a client can hold a connection open forever by
+	// trickling bytes ("Slowloris"), and enough of them exhaust the server.
+	ReadHeaderTimeout time.Duration
+	// ReadTimeout and WriteTimeout bound a whole request. They are generous
+	// because an upload can be up to 50 MB on a slow connection.
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	// IdleTimeout closes keep-alive connections that sit unused.
+	IdleTimeout time.Duration
+	// ShutdownTimeout is how long in-flight requests get to finish on shutdown.
+	ShutdownTimeout time.Duration
+}
+
+func defaultConfig() config {
+	return config{
+		Addr:              ":8080",
+		DBPath:            "./db/database.db",
+		DataDir:           "./data",
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		ShutdownTimeout:   30 * time.Second,
+	}
+}
+
 func main() {
-	// Setup and connect to the database.
+	cfg := defaultConfig()
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "address to listen on")
+	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database file")
+	flag.StringVar(&cfg.DataDir, "data", cfg.DataDir, "folder for deployment files")
+	flag.Parse()
+
+	// Ctrl+C (SIGINT) or a stop request from a process manager (SIGTERM)
+	// cancels ctx, which starts a graceful shutdown.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, cfg, nil); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run starts the server and blocks until ctx is cancelled, then shuts down
+// gracefully. ready, if not nil, is called with the address once the server
+// is listening (tests use it to learn the random port).
+func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	// The starter deleted the database on every start. It is now kept, because the
 	// site files on disk also persist and a hosting platform should survive restarts.
 	// OpenDB creates the db folder if needed and applies the SQLite settings
 	// (foreign keys, busy timeout, WAL); the tests use the same function.
-	db, err := services.OpenDB("./db/database.db")
+	db, err := services.OpenDB(cfg.DBPath)
 	if err != nil {
-		log.Fatalf("Error opening database: %v", err)
+		return fmt.Errorf("opening database: %w", err)
 	}
-
 	defer db.Close()
 
 	// Create the sites and deployments tables if they don't exist yet.
 	store, err := services.NewStore(db)
 	if err != nil {
-		log.Fatalf("Error setting up database: %v", err)
+		return fmt.Errorf("setting up database: %w", err)
 	}
-	// Deployment files live on disk at ./data/{site}/{deploymentID}/.
-	storage := services.NewStorage("./data")
+	storage := services.NewStorage(cfg.DataDir)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
 	routes.NewAPI(store, storage).Register(mux)
 
-	wrappedMux := middleware.LoggingMiddleware(mux)
+	srv := &http.Server{
+		Handler:           middleware.LoggingMiddleware(mux),
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}
 
-	log.Println("Server starting on :8080")
-	log.Fatal(http.ListenAndServe(":8080", wrappedMux))
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", cfg.Addr, err)
+	}
+	log.Printf("Server starting on %s", ln.Addr())
+	if ready != nil {
+		ready(ln.Addr().String())
+	}
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+
+	select {
+	case err := <-serveErr:
+		return err // the server failed on its own
+	case <-ctx.Done():
+	}
+
+	// Graceful shutdown: stop accepting new connections, let requests already
+	// in progress (such as an upload) finish, then close. Requests still running
+	// after ShutdownTimeout are cut off.
+	log.Println("Shutting down: finishing in-flight requests...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutting down: %w", err)
+	}
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	log.Println("Server stopped")
+	return nil
 }

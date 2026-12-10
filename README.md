@@ -28,7 +28,17 @@ go mod tidy
 go run ./cmd/main.go
 ```
 
-The server listens on `http://localhost:8080`. The first build takes a minute while SQLite compiles.
+The server listens on `http://localhost:8080`. The first build takes a minute while SQLite compiles. Press Ctrl+C to stop it; uploads already in progress are allowed to finish first.
+
+Options:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-addr` | `:8080` | Address to listen on |
+| `-db` | `./db/database.db` | SQLite database file |
+| `-data` | `./data` | Folder for deployment files |
+
+For example, `go run ./cmd/main.go -addr :9090` runs on port 9090.
 
 Data is stored locally and persists across restarts:
 
@@ -43,7 +53,7 @@ To start from a clean slate, stop the server and run `rm -rf data db/database.db
 go test ./...
 ```
 
-The tests cover safe extraction, serving, and the HTTP API end to end on a real SQLite database. See [NOTES.md](NOTES.md#testing) for what each test file checks.
+Add `-race` to also check for unsafe concurrent memory access. The tests cover safe extraction, serving, the HTTP API end to end on a real SQLite database, concurrent requests, and the real server over TCP (restarts, graceful shutdown and slow clients). See [NOTES.md](NOTES.md#testing) for what each test file checks.
 
 ## Quick start
 
@@ -134,8 +144,9 @@ The upload itself is limited to 50 MB (413). Bundles must contain pre-built outp
 ## Project structure
 
 ```
-cmd/main.go              Entry point: opens the database, wires routes, starts the server
+cmd/main.go              Entry point: flags, timeouts, graceful shutdown, wiring
 models/models.go         Site and Deployment types
+services/db.go           Opens SQLite with the settings the app relies on
 services/store.go        All database access (SQLite)
 services/storage.go      Safe zip extraction to disk
 routes/sites.go          Site and upload endpoints
