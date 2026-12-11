@@ -101,7 +101,7 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 ## Testing
 
-Run everything with `go test ./...`, or `go test -race ./...` to also check for unsafe concurrent memory access.
+The tests run at three levels: unit tests of single functions with no database or network, integration tests that drive the real router, SQLite and disk together, and end-to-end tests that start the real server on a port. Run everything with `go test ./...`, or `go test -race ./...` to also check for unsafe concurrent memory access.
 
 | File | What it covers |
 | --- | --- |
@@ -110,9 +110,11 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 | `middleware/logging_middleware_test.go` | Each log line has the right status and size (including the implicit 200), every response gets a distinct `X-Request-ID` that appears in its log line, and flushing still works through the wrapper |
 | `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, the API key is enforced over the network while sites stay public, the server refuses to start without a key, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
 | `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
+| `services/store_test.go` | Each `Store` method on its own: duplicate names give `ErrAlreadyExists`, the deployment lifecycle (`uploading` → `ready`/`failed`), lists are newest first, per site, and `[]` when empty, and activation is refused for uploading, failed, other-site or unknown deployments without changing what's live |
+| `services/names_test.go` | Site name rules (including `../etc`, `a/b`, capitals and the 63-character limit) and deployment id format, time ordering and uniqueness |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
 | `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
-| `routes/auth_test.go` | Every management endpoint rejects a missing, wrong, malformed or wrong-scheme key with 401 and `WWW-Authenticate`; the correct key works (scheme case-insensitive); a rejected request changes nothing; sites and previews need no key; an empty configured key rejects everything |
+| `routes/auth_test.go` | The header check on its own (scheme case-insensitive, key case-sensitive, no prefixes or extras), and over HTTP: Every management endpoint rejects a missing, wrong, malformed or wrong-scheme key with 401 and `WWW-Authenticate`; the correct key works (scheme case-insensitive); a rejected request changes nothing; sites and previews need no key; an empty configured key rejects everything |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
 
 The API tests use the real router, database and storage in a temp folder, so they exercise the same code paths as the manual `curl` checks.

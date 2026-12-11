@@ -106,3 +106,38 @@ func TestEmptyConfiguredKeyRejectsEverything(t *testing.T) {
 		}
 	}
 }
+
+// TestValidAPIKey unit-tests the header check on its own, without HTTP.
+func TestValidAPIKey(t *testing.T) {
+	a := &API{APIKey: "secret"}
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"Bearer secret", true},
+		{"bearer secret", true}, // scheme names are case-insensitive
+		{"BEARER secret", true},
+
+		{"", false},
+		{"secret", false},         // no scheme
+		{"Bearer", false},         // no key
+		{"Bearer ", false},        // empty key
+		{"Bearer secre", false},   // prefix of the key
+		{"Bearer secretx", false}, // key plus extra
+		{"Bearer Secret", false},  // keys are case-sensitive
+		{"Bearer  secret", false}, // extra space becomes part of the key
+		{"Basic secret", false},   // wrong scheme
+	}
+	for _, tc := range cases {
+		if got := a.validAPIKey(tc.header); got != tc.want {
+			t.Errorf("validAPIKey(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+
+	empty := &API{}
+	for _, h := range []string{"", "Bearer ", "Bearer anything"} {
+		if empty.validAPIKey(h) {
+			t.Errorf("with no key configured, %q was accepted", h)
+		}
+	}
+}
