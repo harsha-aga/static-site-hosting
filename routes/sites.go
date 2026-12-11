@@ -20,20 +20,27 @@ type API struct {
 	Store          *services.Store
 	Storage        *services.Storage
 	MaxUploadBytes int64
+	// APIKey must be sent as "Authorization: Bearer <key>" on every /sites
+	// request. Serving sites to visitors needs no key.
+	APIKey string
 }
 
-func NewAPI(store *services.Store, storage *services.Storage) *API {
-	return &API{Store: store, Storage: storage, MaxUploadBytes: DefaultMaxUploadBytes}
+func NewAPI(store *services.Store, storage *services.Storage, apiKey string) *API {
+	return &API{Store: store, Storage: storage, MaxUploadBytes: DefaultMaxUploadBytes, APIKey: apiKey}
 }
 
 // Register adds the API routes to the mux.
 // Go 1.22+ patterns match on method and capture {name} for r.PathValue.
 func (a *API) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /sites", a.CreateSite)
-	mux.HandleFunc("GET /sites/{name}", a.GetSite)
-	mux.HandleFunc("POST /sites/{name}/deployments", a.CreateDeployment)
-	mux.HandleFunc("GET /sites/{name}/deployments", a.ListDeployments)
-	mux.HandleFunc("POST /sites/{name}/deployments/{id}/activate", a.ActivateDeployment)
+	// Management API: requires the API key.
+	auth := a.requireAPIKey
+	mux.HandleFunc("POST /sites", auth(a.CreateSite))
+	mux.HandleFunc("GET /sites/{name}", auth(a.GetSite))
+	mux.HandleFunc("POST /sites/{name}/deployments", auth(a.CreateDeployment))
+	mux.HandleFunc("GET /sites/{name}/deployments", auth(a.ListDeployments))
+	mux.HandleFunc("POST /sites/{name}/deployments/{id}/activate", auth(a.ActivateDeployment))
+
+	// Everything below is public: it serves sites to visitors.
 
 	// Serving the live site. GET patterns also answer HEAD requests.
 	mux.HandleFunc("GET /s/{name}", RedirectToSlash)

@@ -29,7 +29,7 @@ Data lives in two places:
 | GET | `/s/{name}/{path}` | Serve the live site in a browser (`/s/{name}` redirects to `/s/{name}/`) | 404 unknown site, no live deployment, or missing file |
 | GET | `/p/{name}/{id}/{path}` | Preview any ready deployment, live or not | 404 unknown or not-ready deployment |
 
-Errors are JSON: `{"error": "..."}`. Server errors (500) are logged in full but return only a generic message, so internal paths or SQL never reach the client.
+All `/sites` endpoints require `Authorization: Bearer <API key>` (401 otherwise); `/s/` and `/p/` are public. Errors are JSON: `{"error": "..."}`. Server errors (500) are logged in full but return only a generic message, so internal paths or SQL never reach the client.
 
 ## Data model
 
@@ -86,6 +86,13 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **The server has timeouts and shuts down gracefully.** A bare `http.ListenAndServe` has no timeouts, so a client that sends its request headers a byte at a time can hold a connection open forever ("Slowloris"), and enough of them exhaust the server. `main.go` sets `ReadHeaderTimeout` (10 s), generous `ReadTimeout`/`WriteTimeout` (5 min, since uploads can be up to 50 MB on a slow link) and an `IdleTimeout`. On Ctrl+C or `SIGTERM` the server stops accepting connections, lets in-flight requests such as uploads finish (up to 30 s), then closes the database. `cmd/main_test.go` checks both over real TCP connections.
 
+**Deploying needs an API key; viewing doesn't.** Without auth, anyone who could reach the server could create sites, upload over someone's site or roll it back. Every `/sites` endpoint now requires `Authorization: Bearer <key>`, checked by one wrapper (`routes/auth.go`) applied where routes are registered, so a new endpoint can't silently skip it. Serving (`/s/`, `/p/`) stays public, since visitors must not need a key. Details:
+
+- **Secure by default.** The key comes from `API_KEY` or `-api-key`. If neither is set the server generates a random 256-bit key and prints it, rather than running open. `run()` also refuses to start with an empty key, and an empty configured key rejects every request (fail closed).
+- **Constant-time comparison.** `subtle.ConstantTimeCompare` takes the same time however much of a guess matches, so timing can't reveal the key byte by byte.
+- **Environment variable preferred.** A flag's value appears in the process list (`ps`) for other users on the machine; an environment variable doesn't.
+- **Rejected before the handler runs.** A request without the key never reaches the handler, so it can't have side effects; a test checks a rejected activate leaves the live site unchanged.
+
 **Every request is logged with its outcome and an id.** One line per request after it finishes: method, path, status, duration, response size and a short random request id, e.g. `GET /s/demo/ 200 1.2ms 780B id=3f9a2c1d`. The id is also returned in an `X-Request-ID` header, so a failing request a user reports can be found in the logs. Capturing the status needs a small wrapper around `http.ResponseWriter`; it implements `Unwrap` so features like flushing still reach the real writer.
 
 **Configuration via flags.** `-addr`, `-db` and `-data` override the defaults (`:8080`, `./db/database.db`, `./data`), so the server can run on another port or against other folders without code changes. The tests use this to run real servers on random ports with temp folders.
@@ -101,10 +108,11 @@ Run everything with `go test ./...`, or `go test -race ./...` to also check for 
 | `services/storage_test.go` | Safe extraction: both example bundles, wrapper-folder stripping, and rejection of zip slip, absolute paths, symlinks, duplicates, missing `index.html`, non-zips, and file-count and size limits, each checked to leave nothing on disk |
 | `routes/serve_test.go` | Serving from a folder: index files, redirects, 404s, no directory listings, custom `404.html`, headers, no escape via `..` or symlinks, and the rollback caching regression |
 | `middleware/logging_middleware_test.go` | Each log line has the right status and size (including the implicit 200), every response gets a distinct `X-Request-ID` that appears in its log line, and flushing still works through the wrapper |
-| `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
+| `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, the API key is enforced over the network while sites stay public, the server refuses to start without a key, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
 | `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
 | `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
+| `routes/auth_test.go` | Every management endpoint rejects a missing, wrong, malformed or wrong-scheme key with 401 and `WWW-Authenticate`; the correct key works (scheme case-insensitive); a rejected request changes nothing; sites and previews need no key; an empty configured key rejects everything |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
 
 The API tests use the real router, database and storage in a temp folder, so they exercise the same code paths as the manual `curl` checks.
@@ -130,13 +138,14 @@ Uploads must contain pre-built static output. The server never runs `npm install
 | Keep failed deployments | Honest, debuggable history | History grows without bound |
 | New uploads go live by default | Simplest "deploy" behaviour; `?activate=false` + preview covers review | A client must remember the flag to stage a release |
 | Keep every deployment's files | Instant rollback to any version | Disk use grows with every upload until old deployments are cleaned up |
+| One shared API key | Simple, and closes the "anyone can deploy" hole | Everyone with the key can manage every site; no per-user audit trail or per-site permissions; rotating it means restarting |
 | Path prefix `/s/{name}/` instead of subdomains | Works locally with no DNS or wildcard certificates | All sites share one origin, so one site's scripts could read another's cookies or storage; sites with absolute links (`/style.css`) break |
 | Generic 500 responses | Internal paths and SQL never leak | Clients get less detail; operators rely on logs |
 
 ## With more time
 
 - Object storage (e.g. S3) and a CDN in front instead of local disk, with metadata in Postgres, so servers are stateless and can scale out
-- Authentication and per-site API keys
+- Per-user or per-site API keys stored hashed in the database, with rotation and revocation without a restart
 - An optional sandboxed build step for projects that need compiling
 - Garbage collection of old deployments, keeping the last N for rollback, and pruning old failed attempts
 - Configurable size and file limits (per site or per plan)

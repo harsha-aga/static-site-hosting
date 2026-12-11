@@ -23,6 +23,7 @@ import (
 const (
 	simpleZip  = "../examples/simple-bundle.zip"
 	complexZip = "../examples/complex-bundle.zip"
+	testAPIKey = "test-api-key"
 )
 
 // newTestServer builds the full API on a fresh database and storage folder.
@@ -41,14 +42,17 @@ func newTestServer(t *testing.T) (http.Handler, *API) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := NewAPI(store, services.NewStorage(filepath.Join(dir, "data")))
+	api := NewAPI(store, services.NewStorage(filepath.Join(dir, "data")), testAPIKey)
 	mux := http.NewServeMux()
 	api.Register(mux)
 	return mux, api
 }
 
+// do sends a request with the API key, like an authorized client.
+// auth_test.go covers requests without it.
 func do(h http.Handler, method, url, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, url, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
@@ -71,6 +75,7 @@ func uploadBytes(t *testing.T, h http.Handler, url string, data []byte) *httptes
 	}
 	req := httptest.NewRequest(http.MethodPost, url, &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr

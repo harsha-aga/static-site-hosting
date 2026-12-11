@@ -15,6 +15,7 @@ Built for the BigCommerce coding assignment; the original brief is in [ASSIGNMEN
 - **Preview URLs** for any ready deployment, live or not
 - **Instant rollback** by switching which deployment is live; no files are copied
 - **Stage a release** with `?activate=false`, preview it, then promote it
+- **API key** required to deploy or manage sites; viewing sites stays public
 
 ## Requirements
 
@@ -27,6 +28,7 @@ Built for the BigCommerce coding assignment; the original brief is in [ASSIGNMEN
 
 ```bash
 go mod tidy
+export API_KEY=choose-a-long-secret
 go run ./cmd/main.go
 ```
 
@@ -39,6 +41,9 @@ Options:
 | `-addr` | `:8080` | Address to listen on |
 | `-db` | `./db/database.db` | SQLite database file |
 | `-data` | `./data` | Folder for deployment files |
+| `-api-key` | `$API_KEY` | Key required on management requests |
+
+If no key is set, the server generates a random one at startup and prints it, so the management API is never left open. Prefer the `API_KEY` environment variable over the flag: a flag's value is visible to other users on the machine in the process list.
 
 For example, `go run ./cmd/main.go -addr :9090` runs on port 9090.
 
@@ -67,49 +72,54 @@ Add `-race` to also check for unsafe concurrent memory access. GitHub Actions ru
 
 ## Quick start
 
-Run these from the project root while the server is running. The example bundles are in `examples/`.
+Run these from the project root while the server is running, in a terminal where `API_KEY` is set to the server's key. The example bundles are in `examples/`.
 
 ```bash
+# Every management request carries the key
+AUTH="Authorization: Bearer $API_KEY"
+
 # Create a site
-curl -X POST localhost:8080/sites -d '{"name":"demo"}'
+curl -H "$AUTH" -X POST localhost:8080/sites -d '{"name":"demo"}'
 
 # Deploy the simple example; it goes live immediately
-curl -F file=@examples/simple-bundle.zip localhost:8080/sites/demo/deployments
+curl -H "$AUTH" -F file=@examples/simple-bundle.zip localhost:8080/sites/demo/deployments
 ```
 
-Open http://localhost:8080/s/demo/ to see the site.
+Open http://localhost:8080/s/demo/ to see the site. Viewing needs no key.
 
 ### Stage, preview, promote and roll back
 
 ```bash
 # Upload a new version without making it live
-curl -F file=@examples/complex-bundle.zip "localhost:8080/sites/demo/deployments?activate=false"
+curl -H "$AUTH" -F file=@examples/complex-bundle.zip "localhost:8080/sites/demo/deployments?activate=false"
 
 # List deployments, newest first; each ready one has a preview_url
-curl localhost:8080/sites/demo/deployments
+curl -H "$AUTH" localhost:8080/sites/demo/deployments
 ```
 
 Open `http://localhost:8080` + the new deployment's `preview_url` to check it, while `/s/demo/` still serves the old version.
 
 ```bash
 # Promote the new version
-curl -X POST localhost:8080/sites/demo/deployments/{NEW_ID}/activate
+curl -H "$AUTH" -X POST localhost:8080/sites/demo/deployments/{NEW_ID}/activate
 
 # Roll back to the previous version
-curl -X POST localhost:8080/sites/demo/deployments/{OLD_ID}/activate
+curl -H "$AUTH" -X POST localhost:8080/sites/demo/deployments/{OLD_ID}/activate
 ```
 
 ## API
 
-| Method | Path | Description | Success | Errors |
-| --- | --- | --- | --- | --- |
-| `POST` | `/sites` | Create a site. Body: `{"name": "my-site"}` | 201 | 400 invalid name, 409 name taken |
-| `GET` | `/sites/{name}` | Site details, including the active deployment id | 200 | 404 |
-| `POST` | `/sites/{name}/deployments` | Upload a zip as multipart field `file`. Goes live unless `?activate=false` | 201 | 400 invalid bundle, 404 unknown site, 413 too large |
-| `GET` | `/sites/{name}/deployments` | Deployment history, newest first | 200 | 404 |
-| `POST` | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (promote or roll back) | 200 | 404 unknown deployment, 409 not ready |
-| `GET` | `/s/{name}/{path}` | Serve the live site | 200 | 404 |
-| `GET` | `/p/{name}/{id}/{path}` | Preview a specific ready deployment | 200 | 404 |
+Every `/sites` endpoint requires `Authorization: Bearer <API key>` and returns **401** without a valid key. Serving (`/s/`, `/p/`) is public.
+
+| Method | Path | Description | Key | Success | Errors |
+| --- | --- | --- | --- | --- | --- |
+| `POST` | `/sites` | Create a site. Body: `{"name": "my-site"}` | yes | 201 | 400 invalid name, 409 name taken |
+| `GET` | `/sites/{name}` | Site details, including the active deployment id | yes | 200 | 404 |
+| `POST` | `/sites/{name}/deployments` | Upload a zip as multipart field `file`. Goes live unless `?activate=false` | yes | 201 | 400 invalid bundle, 404 unknown site, 413 too large |
+| `GET` | `/sites/{name}/deployments` | Deployment history, newest first | yes | 200 | 404 |
+| `POST` | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (promote or roll back) | yes | 200 | 404 unknown deployment, 409 not ready |
+| `GET` | `/s/{name}/{path}` | Serve the live site | no | 200 | 404 |
+| `GET` | `/p/{name}/{id}/{path}` | Preview a specific ready deployment | no | 200 | 404 |
 
 Site names are 1–63 characters of lowercase letters, digits and hyphens. API errors are JSON: `{"error": "..."}`.
 
@@ -159,7 +169,8 @@ models/models.go         Site and Deployment types
 services/db.go           Opens SQLite with the settings the app relies on
 services/store.go        All database access (SQLite)
 services/storage.go      Safe zip extraction to disk
-routes/sites.go          Site and upload endpoints
+routes/sites.go          Site and upload endpoints, route registration
+routes/auth.go           API key check for the management endpoints
 routes/deployments.go    History, activate (rollback) and preview endpoints
 routes/serve.go          Serving deployment files to the browser
 middleware/              Request logging with status, duration and request ids
@@ -168,4 +179,4 @@ examples/                Example site bundles
 
 ## Limitations and next steps
 
-This runs on a single machine with local disk and SQLite, and sites are served under a path prefix rather than their own subdomains. [NOTES.md](NOTES.md) covers the trade-offs and what I'd do with more time, including object storage with a CDN, per-site subdomains, authentication, and cleanup of old deployments.
+This runs on a single machine with local disk and SQLite, and sites are served under a path prefix rather than their own subdomains. [NOTES.md](NOTES.md) covers the trade-offs and what I'd do with more time, including object storage with a CDN, per-site subdomains, per-user keys, and cleanup of old deployments.

@@ -29,7 +29,23 @@ func testConfig(t *testing.T) config {
 	cfg.Addr = "127.0.0.1:0" // port 0: the OS picks a free port
 	cfg.DBPath = filepath.Join(dir, "db", "app.db")
 	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.APIKey = testAPIKey
 	return cfg
+}
+
+const testAPIKey = "test-api-key"
+
+// authed sends a request carrying the API key, like an authorized client.
+func authed(method, url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return http.DefaultClient.Do(req)
 }
 
 type runningServer struct {
@@ -110,10 +126,10 @@ func TestServerSurvivesRestart(t *testing.T) {
 	cfg := testConfig(t)
 
 	s := start(t, cfg)
-	resp, err := http.Post(s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
+	resp, err := authed(http.MethodPost, s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
 	mustStatus(t, resp, err, http.StatusCreated)
 	body, ct := multipartZip(t, simpleZip)
-	resp, err = http.Post(s.URL+"/sites/demo/deployments", ct, bytes.NewReader(body))
+	resp, err = authed(http.MethodPost, s.URL+"/sites/demo/deployments", ct, bytes.NewReader(body))
 	mustStatus(t, resp, err, http.StatusCreated)
 	resp, err = http.Get(s.URL + "/s/demo/")
 	if page := mustStatus(t, resp, err, http.StatusOK); !strings.Contains(page, "Hello, World!") {
@@ -136,7 +152,7 @@ func TestServerSurvivesRestart(t *testing.T) {
 func TestGracefulShutdownFinishesUploads(t *testing.T) {
 	cfg := testConfig(t)
 	s := start(t, cfg)
-	resp, err := http.Post(s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
+	resp, err := authed(http.MethodPost, s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
 	mustStatus(t, resp, err, http.StatusCreated)
 
 	// Send the upload body through a pipe so we control when it finishes.
@@ -148,7 +164,7 @@ func TestGracefulShutdownFinishesUploads(t *testing.T) {
 	}
 	uploaded := make(chan result, 1)
 	go func() {
-		resp, err := http.Post(s.URL+"/sites/demo/deployments", ct, pr)
+		resp, err := authed(http.MethodPost, s.URL+"/sites/demo/deployments", ct, pr)
 		uploaded <- result{resp, err}
 	}()
 
@@ -265,9 +281,47 @@ func TestStartupRecoversInterruptedUploads(t *testing.T) {
 	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
 		t.Error("temp folder from the interrupted upload is still on disk")
 	}
-	resp, err := http.Get(s.URL + "/sites/demo/deployments")
+	resp, err := authed(http.MethodGet, s.URL+"/sites/demo/deployments", "", nil)
 	history := mustStatus(t, resp, err, http.StatusOK)
 	if !strings.Contains(history, `"status":"failed"`) || strings.Contains(history, `"status":"uploading"`) {
 		t.Errorf("interrupted deployment not marked failed: %s", history)
+	}
+}
+
+func TestRunRequiresAPIKey(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.APIKey = ""
+	if err := run(context.Background(), cfg, nil); err == nil {
+		t.Fatal("run started without an API key")
+	}
+}
+
+// TestManagementNeedsKeyOverTheNetwork checks the key is enforced on the real
+// server, while sites stay public.
+func TestManagementNeedsKeyOverTheNetwork(t *testing.T) {
+	s := start(t, testConfig(t))
+	defer s.stop(t)
+
+	resp, err := http.Post(s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
+	mustStatus(t, resp, err, http.StatusUnauthorized)
+
+	resp, err = authed(http.MethodPost, s.URL+"/sites", "application/json", strings.NewReader(`{"name":"demo"}`))
+	mustStatus(t, resp, err, http.StatusCreated)
+
+	body, ct := multipartZip(t, simpleZip)
+	resp, err = authed(http.MethodPost, s.URL+"/sites/demo/deployments", ct, bytes.NewReader(body))
+	mustStatus(t, resp, err, http.StatusCreated)
+
+	resp, err = http.Get(s.URL + "/s/demo/") // a visitor: no key
+	mustStatus(t, resp, err, http.StatusOK)
+}
+
+func TestGeneratedAPIKeysAreLongAndUnique(t *testing.T) {
+	a, b := generateAPIKey(), generateAPIKey()
+	if len(a) != 64 {
+		t.Errorf("key length = %d, want 64 hex characters", len(a))
+	}
+	if a == b {
+		t.Error("two generated keys are identical")
 	}
 }

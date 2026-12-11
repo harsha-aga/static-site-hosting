@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +26,7 @@ type config struct {
 	Addr    string // address to listen on, e.g. ":8080"
 	DBPath  string // SQLite database file
 	DataDir string // folder holding each deployment's files
+	APIKey  string // required on management requests; see routes/auth.go
 
 	// ReadHeaderTimeout closes connections that send their request headers too
 	// slowly. Without it, a client can hold a connection open forever by
@@ -57,7 +60,16 @@ func main() {
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "address to listen on")
 	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database file")
 	flag.StringVar(&cfg.DataDir, "data", cfg.DataDir, "folder for deployment files")
+	// Prefer the API_KEY environment variable: a flag's value is visible to
+	// other users on the machine in the process list (ps).
+	flag.StringVar(&cfg.APIKey, "api-key", os.Getenv("API_KEY"), "API key for the management endpoints (default: $API_KEY)")
 	flag.Parse()
+
+	// Secure by default: never run the management API without a key.
+	if cfg.APIKey == "" {
+		cfg.APIKey = generateAPIKey()
+		log.Printf("No API key set (API_KEY or -api-key). Generated one for this run:\n\n    %s\n", cfg.APIKey)
+	}
 
 	// Ctrl+C (SIGINT) or a stop request from a process manager (SIGTERM)
 	// cancels ctx, which starts a graceful shutdown.
@@ -73,6 +85,10 @@ func main() {
 // gracefully. ready, if not nil, is called with the address once the server
 // is listening (tests use it to learn the random port).
 func run(ctx context.Context, cfg config, ready func(addr string)) error {
+	if cfg.APIKey == "" {
+		return errors.New("an API key is required")
+	}
+
 	// The starter deleted the database on every start. It is now kept, because the
 	// site files on disk also persist and a hosting platform should survive restarts.
 	// OpenDB creates the db folder if needed and applies the SQLite settings
@@ -98,7 +114,7 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
-	routes.NewAPI(store, storage).Register(mux)
+	routes.NewAPI(store, storage, cfg.APIKey).Register(mux)
 
 	srv := &http.Server{
 		Handler:           middleware.LoggingMiddleware(mux),
@@ -158,4 +174,13 @@ func recoverInterruptedUploads(store *services.Store, storage *services.Storage)
 		log.Printf("Recovered from interrupted uploads: %d marked failed, %d temp folders removed", failed, removed)
 	}
 	return nil
+}
+
+// generateAPIKey returns 32 random bytes as hex: far too many to guess.
+func generateAPIKey() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("generating API key: %v", err)
+	}
+	return hex.EncodeToString(b)
 }
