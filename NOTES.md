@@ -26,6 +26,7 @@ Data lives in two places:
 | POST | `/sites/{name}/deployments` | Upload a zip (multipart field `file`); it goes live on success, unless `?activate=false` | 400 bad zip, 404 unknown site, 413 too large |
 | GET | `/sites/{name}/deployments` | Deployment history, newest first, each with `active` and `preview_url` | 404 unknown site |
 | POST | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (rollback or promote) | 404 unknown site or deployment, 409 not ready |
+| DELETE | `/sites/{name}/deployments/{id}` | Delete a deployment and its files (204) | 404 unknown site or deployment, 409 live or still uploading |
 | GET | `/s/{name}/{path}` | Serve the live site in a browser (`/s/{name}` redirects to `/s/{name}/`) | 404 unknown site, no live deployment, or missing file |
 | GET | `/p/{name}/{id}/{path}` | Preview any ready deployment, live or not | 404 unknown or not-ready deployment |
 
@@ -74,6 +75,12 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Rollback is a pointer change.** Every deployment's files stay on disk, and a site only stores which one is live. Activating an older deployment updates that one field, so a rollback is instant and copies no files. Only `ready` deployments of the same site can be activated; the activate endpoint returns 409 for a `failed` one, and the store enforces the same rule in SQL.
 
+**Old deployments are pruned automatically.** Keeping every deployment made rollback instant but let disk use grow forever. After each successful upload, a site keeps its newest N deployments (`-keep`, default 10) plus the live one, which may be older after a rollback; everything else is deleted. That bounds disk use while keeping a rollback window of the last 10 versions. Deployments can also be deleted one at a time with `DELETE`.
+
+**Deleting is safe against rollbacks and partial failures.** The live deployment can't be deleted (409: activate another first), and neither can one still uploading. The "not live" check and the delete are a single SQL statement, so a rollback arriving at the same moment can't make the deployment live between the check and the delete. The database row is deleted before the files: if removing the files then fails, the worst case is an unused folder on disk, whereas the reverse order could leave a `ready` deployment pointing at files that are gone. A pruning failure is logged but doesn't fail the upload that triggered it, since that upload already succeeded.
+
+**Publishing an upload is one transaction (a race found by testing).** A stress test of 20 simultaneous uploads with a retention limit of 3 returned some 500s. An upload marked itself `ready` and then, as a separate step, made itself live. In the gap between the two, another upload finished and pruned: the first upload had *started* earlier, so it counted as old, and being ready but not yet live it was deleted. The first upload then failed to go live because its row was gone. The fix: `PublishDeployment` marks ready and activates in one transaction, so a deployment goes straight from `uploading` (never pruned) to live (never pruned). The handler also builds its response from data it already has instead of reading the row back. A staged upload (`?activate=false`) is ready but not live, so under very heavy concurrent uploads with a small limit it can be pruned as soon as it finishes; that follows the retention rule and is no longer an error. `TestConcurrentUploadsWithPruning` reproduces the race and now passes repeatedly under `-race`.
+
 **Previews reuse the serving code.** `/p/{name}/{id}/` serves a specific deployment through the same `serveFromDir` as the live site, so it behaves identically. The id comes from the URL, so it is looked up in the database (and must be `ready`) before it is ever used in a folder path. Preview responses carry `X-Robots-Tag: noindex` to keep them out of search engines.
 
 **Sites are served under a path prefix, `/s/{name}/`.** This works on `localhost` with no DNS setup. Because the example sites use relative links (`style.css`, `images/sample1.jpg`), `/s/{name}` without a trailing slash redirects to `/s/{name}/`; otherwise the browser would resolve `style.css` to `/s/style.css` and the page would load unstyled. Subfolders get the same redirect. A real host would use a subdomain per site (`{name}.example.com`), which also isolates each site's cookies and scripts from the others.
@@ -111,9 +118,11 @@ The tests run at three levels: unit tests of single functions with no database o
 | `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, the API key is enforced over the network while sites stay public, the server refuses to start without a key, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
 | `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
 | `services/store_test.go` | Each `Store` method on its own: duplicate names give `ErrAlreadyExists`, the deployment lifecycle (`uploading` → `ready`/`failed`), lists are newest first, per site, and `[]` when empty, and activation is refused for uploading, failed, other-site or unknown deployments without changing what's live |
+| `services/store_test.go` (deletion, pruning, publishing) | Publishing marks ready and, optionally, live in one step and only works on an `uploading` deployment of the same site; Deleting refuses the live deployment, one still uploading, other sites' and unknown ids; pruning keeps the newest N plus the live one, is a no-op with `keep = 0`, and is idempotent |
 | `services/names_test.go` | Site name rules (including `../etc`, `a/b`, capitals and the 63-character limit) and deployment id format, time ordering and uniqueness |
 | `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
-| `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, and promote/rollback switches; run with `-race` |
+| `routes/api_test.go` (deletion and pruning) | Over HTTP: deleting the live deployment is 409 and leaves the site up; deleting another removes its row, files and preview; uploads beyond the limit prune the oldest deployments and their files but never the live one, and rollback still works within the window |
+| `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, promote/rollback switches, and 20 simultaneous uploads with a retention limit of 3 (overlapping prunes keep the limit, the site stays up, and every remaining deployment has its files); run with `-race` |
 | `routes/auth_test.go` | The header check on its own (scheme case-insensitive, key case-sensitive, no prefixes or extras), and over HTTP: Every management endpoint rejects a missing, wrong, malformed or wrong-scheme key with 401 and `WWW-Authenticate`; the correct key works (scheme case-insensitive); a rejected request changes nothing; sites and previews need no key; an empty configured key rejects everything |
 | `routes/api_test.go` | The HTTP API end to end on a real SQLite file: creating sites, uploading and serving, upload errors (400, 404, 413), and the full release flow of preview, promote, rollback and refusing a failed deployment, plus deployments being scoped to their own site |
 
@@ -139,7 +148,7 @@ Uploads must contain pre-built static output. The server never runs `npm install
 | Temp folder + rename | A deployment appears all at once or not at all | A crash mid-upload leaves a `.tmp-` folder until the next startup cleans it up |
 | Keep failed deployments | Honest, debuggable history | History grows without bound |
 | New uploads go live by default | Simplest "deploy" behaviour; `?activate=false` + preview covers review | A client must remember the flag to stage a release |
-| Keep every deployment's files | Instant rollback to any version | Disk use grows with every upload until old deployments are cleaned up |
+| Keep the newest 10 deployments plus the live one | Instant rollback within that window; disk use is bounded | Versions older than the window can't be rolled back to; the limit is per site, not by age or total size |
 | One shared API key | Simple, and closes the "anyone can deploy" hole | Everyone with the key can manage every site; no per-user audit trail or per-site permissions; rotating it means restarting |
 | Path prefix `/s/{name}/` instead of subdomains | Works locally with no DNS or wildcard certificates | All sites share one origin, so one site's scripts could read another's cookies or storage; sites with absolute links (`/style.css`) break |
 | Generic 500 responses | Internal paths and SQL never leak | Clients get less detail; operators rely on logs |
@@ -149,7 +158,8 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - Object storage (e.g. S3) and a CDN in front instead of local disk, with metadata in Postgres, so servers are stateless and can scale out
 - Per-user or per-site API keys stored hashed in the database, with rotation and revocation without a restart
 - An optional sandboxed build step for projects that need compiling
-- Garbage collection of old deployments, keeping the last N for rollback, and pruning old failed attempts
+- A startup sweep for deployment folders whose rows were deleted but whose files couldn't be removed
+- Retention by age or total size, and configurable per site
 - Configurable size and file limits (per site or per plan)
 - Request ids inside JSON error bodies, and structured (JSON) logs for a log aggregator
 - A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains

@@ -14,6 +14,10 @@ import (
 var (
 	ErrNotFound      = errors.New("not found")
 	ErrAlreadyExists = errors.New("already exists")
+	// ErrDeploymentLive: the live deployment can't be deleted; activate another first.
+	ErrDeploymentLive = errors.New("deployment is live")
+	// ErrDeploymentInProgress: a deployment still uploading can't be deleted.
+	ErrDeploymentInProgress = errors.New("deployment is still uploading")
 )
 
 var siteNameRe = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
@@ -120,6 +124,39 @@ func (s *Store) MarkDeploymentReady(id string, fileCount int, sizeBytes int64) e
 	return err
 }
 
+// PublishDeployment finishes an upload: it marks the deployment ready and, if
+// activate is true, makes it the site's live deployment, in one transaction.
+//
+// Doing both at once matters when uploads overlap. A deployment that is
+// "uploading" or live is never pruned, but one that is ready and not yet live
+// can be. With two separate steps, another upload's prune could delete this
+// deployment in the gap between them. In one transaction there is no gap.
+// Returns ErrNotFound if the deployment isn't an "uploading" one of this site.
+func (s *Store) PublishDeployment(siteName, id string, fileCount int, sizeBytes int64, activate bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // no effect after a successful Commit
+
+	res, err := tx.Exec(
+		`UPDATE deployments SET status = ?, file_count = ?, size_bytes = ?
+		 WHERE id = ? AND site_name = ? AND status = ?`,
+		models.StatusReady, fileCount, sizeBytes, id, siteName, models.StatusUploading)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	if activate {
+		if _, err := tx.Exec(`UPDATE sites SET active_deployment_id = ? WHERE name = ?`, id, siteName); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // MarkDeploymentFailed sets a deployment to "failed".
 func (s *Store) MarkDeploymentFailed(id string) error {
 	_, err := s.db.Exec(
@@ -140,6 +177,71 @@ func (s *Store) FailInterruptedUploads() (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// DeleteDeployment removes a deployment's row. It refuses the site's live
+// deployment (ErrDeploymentLive) and one still uploading
+// (ErrDeploymentInProgress), and returns ErrNotFound for an unknown id.
+//
+// The "not live" check and the delete are one SQL statement, so a concurrent
+// rollback can't make the deployment live between the check and the delete.
+// The caller removes the files afterwards (see Storage.RemoveDeployment).
+func (s *Store) DeleteDeployment(siteName, id string) error {
+	res, err := s.db.Exec(`
+		DELETE FROM deployments
+		WHERE id = ? AND site_name = ? AND status != ?
+		AND id NOT IN (
+			SELECT active_deployment_id FROM sites
+			WHERE name = ? AND active_deployment_id IS NOT NULL
+		)`, id, siteName, models.StatusUploading, siteName)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return nil
+	}
+
+	// Nothing was deleted: work out why, for a useful error.
+	d, err := s.GetDeployment(siteName, id)
+	if err != nil {
+		return err // ErrNotFound for an unknown id or another site's id
+	}
+	if d.Status == models.StatusUploading {
+		return ErrDeploymentInProgress
+	}
+	return ErrDeploymentLive
+}
+
+// PruneDeployments deletes a site's old deployments, keeping the newest keep
+// deployments plus the live one (which may be older, after a rollback).
+// Deployments still uploading are skipped. It returns the ids it deleted so the
+// caller can remove their files. keep <= 0 keeps everything.
+func (s *Store) PruneDeployments(siteName string, keep int) ([]string, error) {
+	if keep <= 0 {
+		return nil, nil
+	}
+	list, err := s.ListDeployments(siteName) // newest first
+	if err != nil {
+		return nil, err
+	}
+	var deleted []string
+	for i, d := range list {
+		if i < keep {
+			continue
+		}
+		err := s.DeleteDeployment(siteName, d.ID)
+		switch {
+		case err == nil:
+			deleted = append(deleted, d.ID)
+		case errors.Is(err, ErrDeploymentLive),
+			errors.Is(err, ErrDeploymentInProgress),
+			errors.Is(err, ErrNotFound): // e.g. a concurrent prune got it first
+			continue
+		default:
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }
 
 // GetDeployment returns one deployment of a site, or ErrNotFound.

@@ -2,6 +2,7 @@ package routes
 
 import (
 	"errors"
+	"log"
 	"net/http"
 
 	"static-site-hosting/models"
@@ -70,6 +71,57 @@ func (a *API) ActivateDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, newDeploymentView(*d, &d.ID))
+}
+
+// DeleteDeployment handles DELETE /sites/{name}/deployments/{id}.
+// The live deployment can't be deleted (409): activate another one first.
+func (a *API) DeleteDeployment(w http.ResponseWriter, r *http.Request) {
+	site, ok := a.lookupSite(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	err := a.Store.DeleteDeployment(site.Name, id)
+	switch {
+	case errors.Is(err, services.ErrNotFound):
+		writeError(w, http.StatusNotFound, "deployment not found")
+		return
+	case errors.Is(err, services.ErrDeploymentLive):
+		writeError(w, http.StatusConflict, "this deployment is live; activate another deployment before deleting it")
+		return
+	case errors.Is(err, services.ErrDeploymentInProgress):
+		writeError(w, http.StatusConflict, "this deployment is still uploading")
+		return
+	case err != nil:
+		serverError(w, err)
+		return
+	}
+
+	// The row is deleted first, then the files. If removing the files fails,
+	// the result is an unused folder on disk, which is harmless; the reverse
+	// order could leave a "ready" deployment whose files are gone.
+	if err := a.Storage.RemoveDeployment(site.Name, id); err != nil {
+		log.Printf("deployment %s deleted, but removing its files failed: %v", id, err)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// pruneDeployments deletes a site's deployments beyond the retention limit,
+// rows first and then files. A failure is logged, not returned: the upload
+// that triggered it has already succeeded.
+func (a *API) pruneDeployments(site string) {
+	ids, err := a.Store.PruneDeployments(site, a.KeepDeployments)
+	if err != nil {
+		log.Printf("pruning old deployments of %s: %v", site, err)
+	}
+	for _, id := range ids {
+		if err := a.Storage.RemoveDeployment(site, id); err != nil {
+			log.Printf("removing files of pruned deployment %s: %v", id, err)
+		}
+	}
+	if len(ids) > 0 {
+		log.Printf("Pruned %d old deployment(s) of %s, keeping the newest %d and the live one", len(ids), site, a.KeepDeployments)
+	}
 }
 
 // PreviewDeployment handles GET /p/{name}/{id}/{path...}: it serves any ready

@@ -8,8 +8,13 @@ import (
 	"net/http"
 	"os"
 
+	"static-site-hosting/models"
 	"static-site-hosting/services"
 )
+
+// DefaultKeepDeployments is how many recent deployments each site keeps for
+// rollback; older ones are deleted after each successful upload.
+const DefaultKeepDeployments = 10
 
 // DefaultMaxUploadBytes caps the size of an uploaded zip (compressed).
 // The uncompressed size is capped separately by services.Storage.
@@ -23,10 +28,19 @@ type API struct {
 	// APIKey must be sent as "Authorization: Bearer <key>" on every /sites
 	// request. Serving sites to visitors needs no key.
 	APIKey string
+	// KeepDeployments is how many recent deployments a site keeps, plus the
+	// live one; 0 keeps everything.
+	KeepDeployments int
 }
 
 func NewAPI(store *services.Store, storage *services.Storage, apiKey string) *API {
-	return &API{Store: store, Storage: storage, MaxUploadBytes: DefaultMaxUploadBytes, APIKey: apiKey}
+	return &API{
+		Store:           store,
+		Storage:         storage,
+		MaxUploadBytes:  DefaultMaxUploadBytes,
+		APIKey:          apiKey,
+		KeepDeployments: DefaultKeepDeployments,
+	}
 }
 
 // Register adds the API routes to the mux.
@@ -39,6 +53,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /sites/{name}/deployments", auth(a.CreateDeployment))
 	mux.HandleFunc("GET /sites/{name}/deployments", auth(a.ListDeployments))
 	mux.HandleFunc("POST /sites/{name}/deployments/{id}/activate", auth(a.ActivateDeployment))
+	mux.HandleFunc("DELETE /sites/{name}/deployments/{id}", auth(a.DeleteDeployment))
 
 	// Everything below is public: it serves sites to visitors.
 
@@ -154,7 +169,8 @@ func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := services.NewDeploymentID()
-	if _, err := a.Store.CreateDeployment(name, id); err != nil {
+	deployment, err := a.Store.CreateDeployment(name, id)
+	if err != nil {
 		serverError(w, err)
 		return
 	}
@@ -175,27 +191,29 @@ func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.Store.MarkDeploymentReady(id, result.FileCount, result.SizeBytes); err != nil {
-		serverError(w, err)
-		return
-	}
 	// ?activate=false uploads without going live, so the deployment can be
 	// checked at its preview URL first and activated later.
 	activate := r.URL.Query().Get("activate") != "false"
-	if activate {
-		if err := a.Store.SetActiveDeployment(name, id); err != nil {
-			serverError(w, err)
-			return
-		}
-	}
 
-	deployment, err := a.Store.GetDeployment(name, id)
-	if err != nil {
+	// Mark ready and (usually) go live in one step, so a concurrent upload's
+	// pruning can never delete this deployment in between. See PublishDeployment.
+	if err := a.Store.PublishDeployment(name, id, result.FileCount, result.SizeBytes, activate); err != nil {
 		serverError(w, err)
 		return
 	}
+
+	// Build the response from what we already know instead of reading the row
+	// back: with ?activate=false and a small retention limit, a concurrent
+	// prune may already have removed it, which isn't an error for this upload.
+	deployment.Status = models.StatusReady
+	deployment.FileCount = result.FileCount
+	deployment.SizeBytes = result.SizeBytes
 	view := newDeploymentView(*deployment, nil)
 	view.Active = activate
+
+	// Keep disk use bounded: drop deployments beyond the retention limit.
+	a.pruneDeployments(name)
+
 	writeJSON(w, http.StatusCreated, view)
 }
 

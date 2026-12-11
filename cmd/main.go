@@ -27,6 +27,9 @@ type config struct {
 	DBPath  string // SQLite database file
 	DataDir string // folder holding each deployment's files
 	APIKey  string // required on management requests; see routes/auth.go
+	// KeepDeployments is how many recent deployments each site keeps for
+	// rollback (plus the live one); 0 keeps everything.
+	KeepDeployments int
 
 	// ReadHeaderTimeout closes connections that send their request headers too
 	// slowly. Without it, a client can hold a connection open forever by
@@ -45,6 +48,7 @@ type config struct {
 func defaultConfig() config {
 	return config{
 		Addr:              ":8080",
+		KeepDeployments:   routes.DefaultKeepDeployments,
 		DBPath:            "./db/database.db",
 		DataDir:           "./data",
 		ReadHeaderTimeout: 10 * time.Second,
@@ -63,6 +67,7 @@ func main() {
 	// Prefer the API_KEY environment variable: a flag's value is visible to
 	// other users on the machine in the process list (ps).
 	flag.StringVar(&cfg.APIKey, "api-key", os.Getenv("API_KEY"), "API key for the management endpoints (default: $API_KEY)")
+	flag.IntVar(&cfg.KeepDeployments, "keep", cfg.KeepDeployments, "recent deployments to keep per site, plus the live one (0 = keep all)")
 	flag.Parse()
 
 	// Secure by default: never run the management API without a key.
@@ -114,7 +119,9 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello-world", routes.HelloWorldHandler)
-	routes.NewAPI(store, storage, cfg.APIKey).Register(mux)
+	api := routes.NewAPI(store, storage, cfg.APIKey)
+	api.KeepDeployments = cfg.KeepDeployments
+	api.Register(mux)
 
 	srv := &http.Server{
 		Handler:           middleware.LoggingMiddleware(mux),

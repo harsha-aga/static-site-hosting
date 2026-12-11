@@ -36,6 +36,12 @@ func (s *Storage) DeploymentDir(site, id string) string {
 	return filepath.Join(s.Root, site, id)
 }
 
+// RemoveDeployment deletes a deployment's files. Removing a folder that
+// doesn't exist (e.g. a failed upload never had one) is not an error.
+func (s *Storage) RemoveDeployment(site, id string) error {
+	return os.RemoveAll(s.DeploymentDir(site, id))
+}
+
 // RemoveTempDirs deletes leftover ".tmp-" folders from uploads that were
 // interrupted mid-extraction, and returns how many it removed. Like
 // Store.FailInterruptedUploads, call it only at startup.

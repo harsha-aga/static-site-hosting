@@ -24,6 +24,7 @@ var managementRoutes = []struct{ method, url string }{
 	{http.MethodPost, "/sites/demo/deployments"},
 	{http.MethodGet, "/sites/demo/deployments"},
 	{http.MethodPost, "/sites/demo/deployments/some-id/activate"},
+	{http.MethodDelete, "/sites/demo/deployments/some-id"},
 }
 
 func TestManagementRoutesRequireAPIKey(t *testing.T) {

@@ -14,6 +14,7 @@ Built for the BigCommerce coding assignment; the original brief is in [ASSIGNMEN
 - **Deployment history** with a status for every upload (`ready` or `failed`)
 - **Preview URLs** for any ready deployment, live or not
 - **Instant rollback** by switching which deployment is live; no files are copied
+- **Bounded disk use**: each site keeps its newest 10 deployments plus the live one; older ones are deleted automatically, or by hand
 - **Stage a release** with `?activate=false`, preview it, then promote it
 - **API key** required to deploy or manage sites; viewing sites stays public
 
@@ -42,6 +43,7 @@ Options:
 | `-db` | `./db/database.db` | SQLite database file |
 | `-data` | `./data` | Folder for deployment files |
 | `-api-key` | `$API_KEY` | Key required on management requests |
+| `-keep` | `10` | Recent deployments kept per site, plus the live one (`0` keeps all) |
 
 If no key is set, the server generates a random one at startup and prints it, so the management API is never left open. Prefer the `API_KEY` environment variable over the flag: a flag's value is visible to other users on the machine in the process list.
 
@@ -105,6 +107,9 @@ curl -H "$AUTH" -X POST localhost:8080/sites/demo/deployments/{NEW_ID}/activate
 
 # Roll back to the previous version
 curl -H "$AUTH" -X POST localhost:8080/sites/demo/deployments/{OLD_ID}/activate
+
+# Delete a deployment you no longer need (not the live one)
+curl -H "$AUTH" -X DELETE localhost:8080/sites/demo/deployments/{NEW_ID}
 ```
 
 ## API
@@ -118,6 +123,7 @@ Every `/sites` endpoint requires `Authorization: Bearer <API key>` and returns *
 | `POST` | `/sites/{name}/deployments` | Upload a zip as multipart field `file`. Goes live unless `?activate=false` | yes | 201 | 400 invalid bundle, 404 unknown site, 413 too large |
 | `GET` | `/sites/{name}/deployments` | Deployment history, newest first | yes | 200 | 404 |
 | `POST` | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (promote or roll back) | yes | 200 | 404 unknown deployment, 409 not ready |
+| `DELETE` | `/sites/{name}/deployments/{id}` | Delete a deployment and its files | yes | 204 | 404 unknown deployment, 409 live or still uploading |
 | `GET` | `/s/{name}/{path}` | Serve the live site | no | 200 | 404 |
 | `GET` | `/p/{name}/{id}/{path}` | Preview a specific ready deployment | no | 200 | 404 |
 
@@ -171,7 +177,7 @@ services/store.go        All database access (SQLite)
 services/storage.go      Safe zip extraction to disk
 routes/sites.go          Site and upload endpoints, route registration
 routes/auth.go           API key check for the management endpoints
-routes/deployments.go    History, activate (rollback) and preview endpoints
+routes/deployments.go    History, activate (rollback), delete, pruning and preview endpoints
 routes/serve.go          Serving deployment files to the browser
 middleware/              Request logging with status, duration and request ids
 examples/                Example site bundles
@@ -179,4 +185,4 @@ examples/                Example site bundles
 
 ## Limitations and next steps
 
-This runs on a single machine with local disk and SQLite, and sites are served under a path prefix rather than their own subdomains. [NOTES.md](NOTES.md) covers the trade-offs and what I'd do with more time, including object storage with a CDN, per-site subdomains, per-user keys, and cleanup of old deployments.
+This runs on a single machine with local disk and SQLite, and sites are served under a path prefix rather than their own subdomains. [NOTES.md](NOTES.md) covers the trade-offs and what I'd do with more time, including object storage with a CDN, per-site subdomains and per-user keys.

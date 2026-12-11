@@ -267,3 +267,81 @@ func TestDeploymentsAreScopedToTheirSite(t *testing.T) {
 	expectStatus(t, do(h, http.MethodGet, "/p/beta/"+a.ID+"/", ""), http.StatusNotFound)
 	expectPage(t, h, "/s/beta/", "Acme Creative")
 }
+
+func TestDeleteDeployment(t *testing.T) {
+	h, api := newTestServer(t)
+	createSite(t, h, "demo")
+	v1 := deploy(t, h, "/sites/demo/deployments", simpleZip)
+	v2 := deploy(t, h, "/sites/demo/deployments?activate=false", complexZip)
+	v2Dir := api.Storage.DeploymentDir("demo", v2.ID)
+	if _, err := os.Stat(v2Dir); err != nil {
+		t.Fatalf("v2 files missing before delete: %v", err)
+	}
+
+	// The live deployment can't be deleted.
+	expectStatus(t, do(h, http.MethodDelete, "/sites/demo/deployments/"+v1.ID, ""), http.StatusConflict)
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+
+	// A non-live one can: row and files both go.
+	expectStatus(t, do(h, http.MethodDelete, "/sites/demo/deployments/"+v2.ID, ""), http.StatusNoContent)
+	if _, err := os.Stat(v2Dir); !os.IsNotExist(err) {
+		t.Error("v2 files still on disk after delete")
+	}
+	expectStatus(t, do(h, http.MethodGet, v2.PreviewURL, ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+v2.ID+"/activate", ""), http.StatusNotFound)
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if len(history) != 1 || history[0].ID != v1.ID {
+		t.Errorf("history = %+v, want only v1", history)
+	}
+
+	// Deleting again, or an unknown id, is 404.
+	expectStatus(t, do(h, http.MethodDelete, "/sites/demo/deployments/"+v2.ID, ""), http.StatusNotFound)
+	expectStatus(t, do(h, http.MethodDelete, "/sites/nope/deployments/"+v1.ID, ""), http.StatusNotFound)
+
+	// Once another deployment is live, the old live one can be deleted.
+	deploy(t, h, "/sites/demo/deployments", complexZip) // v3, now live
+	expectStatus(t, do(h, http.MethodDelete, "/sites/demo/deployments/"+v1.ID, ""), http.StatusNoContent)
+	expectPage(t, h, "/s/demo/", "Acme Creative")
+}
+
+func TestUploadsPruneOldDeployments(t *testing.T) {
+	h, api := newTestServer(t)
+	api.KeepDeployments = 2
+	createSite(t, h, "demo")
+
+	var ids []string
+	for i := 0; i < 4; i++ {
+		ids = append(ids, deploy(t, h, "/sites/demo/deployments", simpleZip).ID)
+	}
+
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if len(history) != 2 || history[0].ID != ids[3] || history[1].ID != ids[2] {
+		t.Fatalf("history = %+v, want the newest two", history)
+	}
+	for _, old := range ids[:2] {
+		if _, err := os.Stat(api.Storage.DeploymentDir("demo", old)); !os.IsNotExist(err) {
+			t.Errorf("files of pruned deployment %s are still on disk", old)
+		}
+	}
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+
+	// Rollback still works within the kept window.
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+ids[2]+"/activate", ""), http.StatusOK)
+}
+
+func TestPruningKeepsTheLiveDeployment(t *testing.T) {
+	h, api := newTestServer(t)
+	api.KeepDeployments = 1
+	createSite(t, h, "demo")
+
+	live := deploy(t, h, "/sites/demo/deployments", simpleZip)
+	// Two staged uploads that don't go live: pruning must not remove the live one.
+	deploy(t, h, "/sites/demo/deployments?activate=false", complexZip)
+	newest := deploy(t, h, "/sites/demo/deployments?activate=false", complexZip)
+
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if len(history) != 2 || history[0].ID != newest.ID || history[1].ID != live.ID {
+		t.Fatalf("history = %+v, want the newest one plus the live one", history)
+	}
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+}

@@ -215,3 +215,24 @@ func TestExtractRejectsDuplicateEntries(t *testing.T) {
 	}
 	assertNothingWritten(t, root, "site", "d1")
 }
+
+func TestRemoveDeployment(t *testing.T) {
+	s := NewStorage(t.TempDir())
+	if _, err := s.Extract("../examples/simple-bundle.zip", "demo", "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Extract("../examples/simple-bundle.zip", "demo", "d2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RemoveDeployment("demo", "d1"); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, s.DeploymentDir("demo", "d1"))
+	assertExists(t, filepath.Join(s.DeploymentDir("demo", "d2"), "index.html")) // untouched
+
+	// Removing something already gone (or never written, like a failed upload) is fine.
+	if err := s.RemoveDeployment("demo", "d1"); err != nil {
+		t.Errorf("removing a missing deployment: %v", err)
+	}
+}

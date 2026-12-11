@@ -201,3 +201,168 @@ func TestStoreSetActiveDeployment(t *testing.T) {
 		t.Errorf("active deployment = %v, want %s", site.ActiveDeploymentID, live)
 	}
 }
+
+func TestStoreDeleteDeployment(t *testing.T) {
+	s := newStore(t)
+	mustCreateSite(t, s, "demo")
+	mustCreateSite(t, s, "other")
+
+	live := readyDeployment(t, s, "demo")
+	if err := s.SetActiveDeployment("demo", live); err != nil {
+		t.Fatal(err)
+	}
+	old := readyDeployment(t, s, "demo")
+	failed := NewDeploymentID()
+	if _, err := s.CreateDeployment("demo", failed); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDeploymentFailed(failed); err != nil {
+		t.Fatal(err)
+	}
+	uploading := NewDeploymentID()
+	if _, err := s.CreateDeployment("demo", uploading); err != nil {
+		t.Fatal(err)
+	}
+	otherSites := readyDeployment(t, s, "other")
+
+	refused := []struct {
+		name string
+		id   string
+		want error
+	}{
+		{"the live deployment", live, ErrDeploymentLive},
+		{"still uploading", uploading, ErrDeploymentInProgress},
+		{"another site's deployment", otherSites, ErrNotFound},
+		{"unknown id", "no-such-id", ErrNotFound},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.DeleteDeployment("demo", tc.id); !errors.Is(err, tc.want) {
+				t.Errorf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	for _, id := range []string{old, failed} {
+		if err := s.DeleteDeployment("demo", id); err != nil {
+			t.Errorf("deleting %s: %v", id, err)
+		}
+		if _, err := s.GetDeployment("demo", id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s still exists after delete", id)
+		}
+	}
+	if err := s.DeleteDeployment("demo", old); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second delete: err = %v, want ErrNotFound", err)
+	}
+
+	// The refused ones are untouched.
+	for _, id := range []string{live, uploading} {
+		if _, err := s.GetDeployment("demo", id); err != nil {
+			t.Errorf("%s was deleted: %v", id, err)
+		}
+	}
+}
+
+func TestStorePruneDeployments(t *testing.T) {
+	s := newStore(t)
+	mustCreateSite(t, s, "demo")
+
+	// Five deployments, oldest first; the oldest is live (as after a rollback).
+	var ids []string
+	for i := 0; i < 5; i++ {
+		ids = append(ids, readyDeployment(t, s, "demo"))
+	}
+	if err := s.SetActiveDeployment("demo", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	// keep <= 0 keeps everything.
+	if deleted, err := s.PruneDeployments("demo", 0); err != nil || len(deleted) != 0 {
+		t.Fatalf("keep=0: deleted %v, err %v; want nothing deleted", deleted, err)
+	}
+
+	// Keep the newest 2 plus the live one: ids[1] and ids[2] go.
+	deleted, err := s.PruneDeployments("demo", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDeleted := map[string]bool{ids[1]: true, ids[2]: true}
+	if len(deleted) != len(wantDeleted) {
+		t.Fatalf("deleted %v, want %v and %v", deleted, ids[1], ids[2])
+	}
+	for _, id := range deleted {
+		if !wantDeleted[id] {
+			t.Errorf("deleted %s, which should have been kept", id)
+		}
+	}
+
+	list, err := s.ListDeployments("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{ids[4], ids[3], ids[0]} // newest two, then the live one
+	if len(list) != len(want) {
+		t.Fatalf("%d deployments left, want %d", len(list), len(want))
+	}
+	for i, d := range list {
+		if d.ID != want[i] {
+			t.Errorf("remaining[%d] = %s, want %s", i, d.ID, want[i])
+		}
+	}
+
+	// Pruning again changes nothing.
+	if deleted, _ := s.PruneDeployments("demo", 2); len(deleted) != 0 {
+		t.Errorf("second prune deleted %v, want nothing", deleted)
+	}
+}
+
+func TestStorePublishDeployment(t *testing.T) {
+	s := newStore(t)
+	mustCreateSite(t, s, "demo")
+	mustCreateSite(t, s, "other")
+
+	uploading := func() string {
+		id := NewDeploymentID()
+		if _, err := s.CreateDeployment("demo", id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// activate = true: ready and live in one step.
+	live := uploading()
+	if err := s.PublishDeployment("demo", live, 4, 400, true); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := s.GetDeployment("demo", live)
+	if d.Status != models.StatusReady || d.FileCount != 4 || d.SizeBytes != 400 {
+		t.Errorf("after publish: %+v", d)
+	}
+	site, _ := s.GetSite("demo")
+	if site.ActiveDeploymentID == nil || *site.ActiveDeploymentID != live {
+		t.Errorf("active = %v, want %s", site.ActiveDeploymentID, live)
+	}
+
+	// activate = false: ready, but the live deployment doesn't change.
+	staged := uploading()
+	if err := s.PublishDeployment("demo", staged, 1, 10, false); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDeployment("demo", staged); d.Status != models.StatusReady {
+		t.Errorf("staged status = %q, want ready", d.Status)
+	}
+	if site, _ := s.GetSite("demo"); *site.ActiveDeploymentID != live {
+		t.Errorf("staged publish changed the live deployment to %s", *site.ActiveDeploymentID)
+	}
+
+	// Only an "uploading" deployment of this site can be published.
+	if err := s.PublishDeployment("demo", live, 4, 400, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("publishing twice: err = %v, want ErrNotFound", err)
+	}
+	if err := s.PublishDeployment("other", uploading(), 1, 1, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("publishing under another site: err = %v, want ErrNotFound", err)
+	}
+	if site, _ := s.GetSite("other"); site.ActiveDeploymentID != nil {
+		t.Error("a failed publish still changed the other site's live deployment")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -36,7 +37,8 @@ func runParallel(n int, fn func(i int)) {
 // TestConcurrentUploads deploys many bundles to one site at once while other
 // requests read the site. Every upload must succeed and be recorded.
 func TestConcurrentUploads(t *testing.T) {
-	h, _ := newTestServer(t)
+	h, api := newTestServer(t)
+	api.KeepDeployments = 0 // keep every upload so all of them can be counted
 	createSite(t, h, "demo")
 	deploy(t, h, "/sites/demo/deployments", simpleZip) // so reads have a live site
 	zip, err := os.ReadFile(simpleZip)
@@ -141,5 +143,56 @@ func TestConcurrentActivations(t *testing.T) {
 	}
 	if active != 1 {
 		t.Errorf("%d deployments are active, want exactly 1", active)
+	}
+}
+
+// TestConcurrentUploadsWithPruning uploads many bundles at once with a small
+// retention limit, so several uploads prune at the same moment and may pick
+// the same old deployments. Every upload must still succeed, the limit must
+// hold, the site must stay up, and every remaining row must have its files.
+func TestConcurrentUploadsWithPruning(t *testing.T) {
+	h, api := newTestServer(t)
+	api.KeepDeployments = 3
+	createSite(t, h, "demo")
+	zip, err := os.ReadFile(simpleZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	statuses := make([]int, parallel)
+	runParallel(parallel, func(i int) {
+		statuses[i] = uploadBytes(t, h, "/sites/demo/deployments", zip).Code
+	})
+	for i, code := range statuses {
+		if code != http.StatusCreated {
+			t.Errorf("upload %d: status = %d, want 201", i, code)
+		}
+	}
+
+	history := decode[[]deploymentView](t, do(h, http.MethodGet, "/sites/demo/deployments", ""))
+	if max := api.KeepDeployments + 1; len(history) > max {
+		t.Errorf("%d deployments kept, want at most %d", len(history), max)
+	}
+	active := 0
+	for _, d := range history {
+		if d.Active {
+			active++
+		}
+		if _, err := os.Stat(api.Storage.DeploymentDir("demo", d.ID)); err != nil {
+			t.Errorf("deployment %s is in the history but its files are missing", d.ID)
+		}
+	}
+	if active != 1 {
+		t.Errorf("%d deployments are active, want exactly 1", active)
+	}
+	expectPage(t, h, "/s/demo/", "Hello, World!")
+
+	// No pruned deployment left its folder behind.
+	entries, err := os.ReadDir(filepath.Join(api.Storage.Root, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(history) {
+		t.Errorf("%d folders on disk, %d deployments in the history", len(entries), len(history))
 	}
 }
