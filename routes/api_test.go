@@ -2,6 +2,7 @@ package routes
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -29,6 +30,14 @@ const (
 // newTestServer builds the full API on a fresh database and storage folder.
 func newTestServer(t *testing.T) (http.Handler, *API) {
 	t.Helper()
+	h, api, _ := newTestServerWithDB(t)
+	return h, api
+}
+
+// newTestServerWithDB is newTestServer that also returns the database, so a
+// test can close it to simulate the database failing.
+func newTestServerWithDB(t *testing.T) (http.Handler, *API, *sql.DB) {
+	t.Helper()
 	dir := t.TempDir()
 
 	// Same database settings as the real server.
@@ -45,7 +54,7 @@ func newTestServer(t *testing.T) (http.Handler, *API) {
 	api := NewAPI(store, services.NewStorage(filepath.Join(dir, "data")), testAPIKey)
 	mux := http.NewServeMux()
 	api.Register(mux)
-	return mux, api
+	return mux, api, db
 }
 
 // do sends a request with the API key, like an authorized client.
