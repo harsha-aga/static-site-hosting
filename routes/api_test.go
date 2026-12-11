@@ -345,3 +345,63 @@ func TestPruningKeepsTheLiveDeployment(t *testing.T) {
 	}
 	expectPage(t, h, "/s/demo/", "Hello, World!")
 }
+
+func TestSiteDetails(t *testing.T) {
+	h, _ := newTestServer(t)
+
+	// Created with a title and description (surrounding spaces are trimmed).
+	rr := do(h, http.MethodPost, "/sites", `{"name":"demo","title":"  Acme Site ","description":"Spring campaign"}`)
+	expectStatus(t, rr, http.StatusCreated)
+	site := decode[models.Site](t, rr)
+	if site.Title != "Acme Site" || site.Description != "Spring campaign" {
+		t.Fatalf("created %+v", site)
+	}
+
+	// Name only still works; the details are empty.
+	rr = do(h, http.MethodPost, "/sites", `{"name":"plain"}`)
+	expectStatus(t, rr, http.StatusCreated)
+	if s := decode[models.Site](t, rr); s.Title != "" || s.Description != "" {
+		t.Errorf("site without details: %+v", s)
+	}
+
+	// PATCH changes only what is sent.
+	rr = do(h, http.MethodPatch, "/sites/demo", `{"description":"Summer campaign"}`)
+	expectStatus(t, rr, http.StatusOK)
+	if s := decode[models.Site](t, rr); s.Title != "Acme Site" || s.Description != "Summer campaign" {
+		t.Errorf("after PATCH: %+v", s)
+	}
+
+	// Uploads and rollbacks describe versions, not the site: details stay.
+	v1 := deploy(t, h, "/sites/demo/deployments", simpleZip)
+	deploy(t, h, "/sites/demo/deployments", complexZip)
+	expectStatus(t, do(h, http.MethodPost, "/sites/demo/deployments/"+v1.ID+"/activate", ""), http.StatusOK)
+	if s := decode[models.Site](t, do(h, http.MethodGet, "/sites/demo", "")); s.Title != "Acme Site" || s.Description != "Summer campaign" {
+		t.Errorf("after upload and rollback: %+v", s)
+	}
+
+	rejected := []struct {
+		name, method, url, body string
+		want                    int
+	}{
+		{"rename", http.MethodPatch, "/sites/demo", `{"name":"other"}`, http.StatusBadRequest},
+		{"nothing to update", http.MethodPatch, "/sites/demo", `{}`, http.StatusBadRequest},
+		{"unknown field", http.MethodPatch, "/sites/demo", `{"titel":"typo"}`, http.StatusBadRequest},
+		{"not JSON", http.MethodPatch, "/sites/demo", `title=x`, http.StatusBadRequest},
+		{"title too long", http.MethodPatch, "/sites/demo", `{"title":"` + strings.Repeat("a", 101) + `"}`, http.StatusBadRequest},
+		{"title over two lines", http.MethodPatch, "/sites/demo", `{"title":"a\nb"}`, http.StatusBadRequest},
+		{"unknown site", http.MethodPatch, "/sites/missing", `{"title":"x"}`, http.StatusNotFound},
+		{"create with too long title", http.MethodPost, "/sites", `{"name":"long","title":"` + strings.Repeat("a", 101) + `"}`, http.StatusBadRequest},
+		{"create with unknown field", http.MethodPost, "/sites", `{"name":"typo","titel":"x"}`, http.StatusBadRequest},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			expectStatus(t, do(h, tc.method, tc.url, tc.body), tc.want)
+		})
+	}
+
+	// None of the rejected requests changed anything.
+	if s := decode[models.Site](t, do(h, http.MethodGet, "/sites/demo", "")); s.Title != "Acme Site" || s.Description != "Summer campaign" {
+		t.Errorf("after rejected requests: %+v", s)
+	}
+	expectStatus(t, do(h, http.MethodGet, "/sites/long", ""), http.StatusNotFound)
+}

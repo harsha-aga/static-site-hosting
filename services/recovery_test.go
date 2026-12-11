@@ -18,7 +18,7 @@ func TestFailInterruptedUploads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateSite("demo"); err != nil {
+	if _, err := store.CreateSite("demo", "", ""); err != nil {
 		t.Fatal(err)
 	}
 

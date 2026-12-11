@@ -21,6 +21,7 @@ func request(h http.Handler, method, url, authorization string) *httptest.Respon
 var managementRoutes = []struct{ method, url string }{
 	{http.MethodPost, "/sites"},
 	{http.MethodGet, "/sites/demo"},
+	{http.MethodPatch, "/sites/demo"},
 	{http.MethodPost, "/sites/demo/deployments"},
 	{http.MethodGet, "/sites/demo/deployments"},
 	{http.MethodPost, "/sites/demo/deployments/some-id/activate"},

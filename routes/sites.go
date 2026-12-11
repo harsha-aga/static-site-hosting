@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"static-site-hosting/models"
 	"static-site-hosting/services"
@@ -50,6 +51,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	auth := a.requireAPIKey
 	mux.HandleFunc("POST /sites", auth(a.CreateSite))
 	mux.HandleFunc("GET /sites/{name}", auth(a.GetSite))
+	mux.HandleFunc("PATCH /sites/{name}", auth(a.UpdateSite))
 	mux.HandleFunc("POST /sites/{name}/deployments", auth(a.CreateDeployment))
 	mux.HandleFunc("GET /sites/{name}/deployments", auth(a.ListDeployments))
 	mux.HandleFunc("POST /sites/{name}/deployments/{id}/activate", auth(a.ActivateDeployment))
@@ -66,22 +68,30 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /p/{name}/{id}/{path...}", a.PreviewDeployment)
 }
 
-// CreateSite handles POST /sites with a JSON body {"name": "my-site"}.
+// CreateSite handles POST /sites with a JSON body like
+// {"name": "my-site", "title": "My Site", "description": "..."}.
+// Only name is required; title and description describe the site and can be
+// changed later with PATCH.
 func (a *API) CreateSite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
+		Name        string `json:"name"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // a site name never needs more than 1 MB
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, `expected a JSON body like {"name": "my-site"}`)
+	if !decodeJSON(w, r, &req, `expected a JSON body like {"name": "my-site", "title": "My Site", "description": "..."}`) {
 		return
 	}
 	if !services.ValidSiteName(req.Name) {
 		writeError(w, http.StatusBadRequest, "site name must be 1-63 characters: lowercase letters, digits and hyphens")
 		return
 	}
+	title, description := strings.TrimSpace(req.Title), strings.TrimSpace(req.Description)
+	if msg := services.CheckSiteDetails(title, description); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
 
-	site, err := a.Store.CreateSite(req.Name)
+	site, err := a.Store.CreateSite(req.Name, title, description)
 	if errors.Is(err, services.ErrAlreadyExists) {
 		writeError(w, http.StatusConflict, "a site with this name already exists")
 		return
@@ -91,6 +101,74 @@ func (a *API) CreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, site)
+}
+
+// UpdateSite handles PATCH /sites/{name}: it changes the title and/or
+// description. Fields left out of the body keep their current values. The
+// name can't be changed, because it is part of every URL of the site.
+func (a *API) UpdateSite(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !services.ValidSiteName(name) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+
+	// Pointers tell "not sent" (nil) apart from "sent as empty" (""), so
+	// {"description": ""} clears the description but leaves the title alone.
+	var req struct {
+		Name        *string `json:"name"`
+		Title       *string `json:"title"`
+		Description *string `json:"description"`
+	}
+	if !decodeJSON(w, r, &req, `expected a JSON body like {"title": "My Site", "description": "..."}`) {
+		return
+	}
+	if req.Name != nil {
+		writeError(w, http.StatusBadRequest, "a site's name can't be changed: it is part of every URL of the site")
+		return
+	}
+	if req.Title == nil && req.Description == nil {
+		writeError(w, http.StatusBadRequest, "nothing to update: send a title and/or a description")
+		return
+	}
+	var title, description string
+	if req.Title != nil {
+		title = strings.TrimSpace(*req.Title)
+		req.Title = &title
+	}
+	if req.Description != nil {
+		description = strings.TrimSpace(*req.Description)
+		req.Description = &description
+	}
+	if msg := services.CheckSiteDetails(title, description); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	site, err := a.Store.UpdateSite(name, req.Title, req.Description)
+	if errors.Is(err, services.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, site)
+}
+
+// decodeJSON reads a small JSON request body into v. Unknown fields are
+// rejected, so a typo such as "titel" is reported instead of silently ignored.
+// On failure it writes a 400 with usage and returns false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any, usage string) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // site details never need more than 1 MB
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, usage)
+		return false
+	}
+	return true
 }
 
 // GetSite handles GET /sites/{name}.

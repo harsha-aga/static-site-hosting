@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"static-site-hosting/models"
 )
@@ -26,6 +29,29 @@ var siteNameRe = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
 // so a site name can never contain "/" or ".." and escape its folder on disk.
 func ValidSiteName(name string) bool {
 	return siteNameRe.MatchString(name)
+}
+
+// Limits on the user-provided site details. They keep a site record small and
+// stop the API from being used to store arbitrary amounts of text.
+const (
+	MaxTitleLength       = 100
+	MaxDescriptionLength = 1000
+)
+
+// CheckSiteDetails returns why a title or description is invalid, as a message
+// for the API client, or "" if both are fine. Lengths count characters, not
+// bytes, so "café" is 4 long.
+func CheckSiteDetails(title, description string) string {
+	if utf8.RuneCountInString(title) > MaxTitleLength {
+		return fmt.Sprintf("title must be at most %d characters", MaxTitleLength)
+	}
+	if strings.ContainsAny(title, "\r\n") {
+		return "title must be a single line"
+	}
+	if utf8.RuneCountInString(description) > MaxDescriptionLength {
+		return fmt.Sprintf("description must be at most %d characters", MaxDescriptionLength)
+	}
+	return ""
 }
 
 // NewDeploymentID returns an id like "20261210T150405-a1b2c3d4":
@@ -54,6 +80,8 @@ func (s *Store) migrate() error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS sites (
 	name TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
 	active_deployment_id TEXT,
 	created_at DATETIME NOT NULL
 );
@@ -65,16 +93,56 @@ CREATE TABLE IF NOT EXISTS deployments (
 	size_bytes INTEGER NOT NULL DEFAULT 0,
 	created_at DATETIME NOT NULL
 );`)
+	if err != nil {
+		return err
+	}
+
+	// Databases created before sites had a title and description already have
+	// a sites table, and CREATE TABLE IF NOT EXISTS leaves it untouched, so add
+	// the new columns to it. Existing sites get empty values.
+	for _, col := range []string{"title", "description"} {
+		if err := s.addColumnIfMissing("sites", col, "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addColumnIfMissing adds a column to an existing table unless it's already
+// there, so migrate can run safely on every startup.
+func (s *Store) addColumnIfMissing(table, column, definition string) error {
+	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	// table, column and definition are constants from migrate, never user input.
+	_, err = s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition))
 	return err
 }
 
-// CreateSite inserts a new site. It returns ErrAlreadyExists if the name is taken.
-// ON CONFLICT DO NOTHING makes the duplicate check and the insert one atomic step.
-func (s *Store) CreateSite(name string) (*models.Site, error) {
-	site := &models.Site{Name: name, CreatedAt: time.Now().UTC()}
+// CreateSite inserts a new site with an optional title and description.
+// It returns ErrAlreadyExists if the name is taken. ON CONFLICT DO NOTHING
+// makes the duplicate check and the insert one atomic step.
+func (s *Store) CreateSite(name, title, description string) (*models.Site, error) {
+	site := &models.Site{Name: name, Title: title, Description: description, CreatedAt: time.Now().UTC()}
 	res, err := s.db.Exec(
-		`INSERT INTO sites (name, created_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING`,
-		site.Name, site.CreatedAt)
+		`INSERT INTO sites (name, title, description, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(name) DO NOTHING`,
+		site.Name, site.Title, site.Description, site.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -88,8 +156,8 @@ func (s *Store) CreateSite(name string) (*models.Site, error) {
 func (s *Store) GetSite(name string) (*models.Site, error) {
 	var site models.Site
 	err := s.db.QueryRow(
-		`SELECT name, active_deployment_id, created_at FROM sites WHERE name = ?`, name,
-	).Scan(&site.Name, &site.ActiveDeploymentID, &site.CreatedAt)
+		`SELECT name, title, description, active_deployment_id, created_at FROM sites WHERE name = ?`, name,
+	).Scan(&site.Name, &site.Title, &site.Description, &site.ActiveDeploymentID, &site.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -97,6 +165,24 @@ func (s *Store) GetSite(name string) (*models.Site, error) {
 		return nil, err
 	}
 	return &site, nil
+}
+
+// UpdateSite changes a site's title and/or description. A nil pointer leaves
+// that field as it is, so callers update only what they were given (PATCH).
+// The name can't be changed: it's part of every URL of the site.
+// Returns ErrNotFound for an unknown site.
+func (s *Store) UpdateSite(name string, title, description *string) (*models.Site, error) {
+	// COALESCE(NULL, title) keeps the current value when a field wasn't given.
+	res, err := s.db.Exec(
+		`UPDATE sites SET title = COALESCE(?, title), description = COALESCE(?, description)
+		 WHERE name = ?`, title, description, name)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetSite(name)
 }
 
 // CreateDeployment records a new deployment in the "uploading" state.

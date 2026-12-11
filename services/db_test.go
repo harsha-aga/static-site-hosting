@@ -66,7 +66,7 @@ func TestDataSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateSite("demo"); err != nil {
+	if _, err := store.CreateSite("demo", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	id := NewDeploymentID()
@@ -97,5 +97,47 @@ func TestDataSurvivesReopen(t *testing.T) {
 	}
 	if site.ActiveDeploymentID == nil || *site.ActiveDeploymentID != id {
 		t.Errorf("active deployment = %v, want %s", site.ActiveDeploymentID, id)
+	}
+}
+
+// TestMigrateAddsSiteDetailColumns opens a database created before sites had a
+// title and description (the original schema) and checks NewStore adds the
+// columns without losing existing data, and that running it again is harmless.
+func TestMigrateAddsSiteDetailColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// The schema as it was before the title and description columns existed.
+	if _, err := db.Exec(`
+CREATE TABLE sites (
+	name TEXT PRIMARY KEY,
+	active_deployment_id TEXT,
+	created_at DATETIME NOT NULL
+);
+INSERT INTO sites (name, created_at) VALUES ('old-site', '2026-12-01 10:00:00');`); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ { // the second run must find the columns and do nothing
+		if _, err := NewStore(db); err != nil {
+			t.Fatalf("migration run %d: %v", i+1, err)
+		}
+	}
+	store, _ := NewStore(db)
+
+	site, err := store.GetSite("old-site")
+	if err != nil {
+		t.Fatalf("existing site lost in migration: %v", err)
+	}
+	if site.Title != "" || site.Description != "" {
+		t.Errorf("existing site should get empty details, got %+v", site)
+	}
+	title := "Now with a title"
+	if _, err := store.UpdateSite("old-site", &title, nil); err != nil {
+		t.Errorf("updating a migrated site: %v", err)
 	}
 }

@@ -10,9 +10,9 @@ I built the assignment in two phases, and the commit history shows them in order
 
 | Feature | Where |
 | --- | --- |
-| Sites and deployments in SQLite | `services/store.go`, `models/models.go` |
+| Sites with a title and description, and deployments, in SQLite | `services/store.go`, `models/models.go` |
 | Safe zip extraction | `services/storage.go` |
-| Upload and site endpoints | `routes/sites.go` |
+| Site endpoints (create, view, update details) and upload | `routes/sites.go` |
 | Serving the live site, with caching that survives rollback | `routes/serve.go` |
 | Deployment history, previews and rollback | `routes/deployments.go` |
 | Tests for all of the above | `services/storage_test.go`, `routes/serve_test.go`, `routes/api_test.go` |
@@ -54,8 +54,9 @@ Data lives in two places:
 
 | Method | Path | Does | Errors |
 | --- | --- | --- | --- |
-| POST | `/sites` | Create a site from `{"name": "my-site"}` | 400 invalid name, 409 name taken |
-| GET | `/sites/{name}` | Site details, including the active deployment id | 404 unknown site |
+| POST | `/sites` | Create a site from `{"name": "my-site", "title": "...", "description": "..."}` (title and description optional) | 400 invalid name or details, 409 name taken |
+| GET | `/sites/{name}` | Site details: title, description and the active deployment id | 404 unknown site |
+| PATCH | `/sites/{name}` | Change the title and/or description; omitted fields keep their values | 400 invalid details or rename attempt, 404 unknown site |
 | POST | `/sites/{name}/deployments` | Upload a zip (multipart field `file`); it goes live on success, unless `?activate=false` | 400 bad zip, 404 unknown site, 413 too large |
 | GET | `/sites/{name}/deployments` | Deployment history, newest first, each with `active` and `preview_url` | 404 unknown site |
 | POST | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (rollback or promote) | 404 unknown site or deployment, 409 not ready |
@@ -67,7 +68,7 @@ All `/sites` endpoints require `Authorization: Bearer <API key>` (401 otherwise)
 
 ## Data model
 
-- `sites`: `name` (primary key), `active_deployment_id` (nullable), `created_at`
+- `sites`: `name` (primary key), `title`, `description`, `active_deployment_id` (nullable), `created_at`
 - `deployments`: `id` (primary key), `site_name` (references `sites`), `status`, `file_count`, `size_bytes`, `created_at`
 
 A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
@@ -114,6 +115,10 @@ A deployment moves through `uploading` → `ready`, or `uploading` → `failed`.
 
 **Publishing an upload is one transaction (a race found by testing).** A stress test of 20 simultaneous uploads with a retention limit of 3 returned some 500s. An upload marked itself `ready` and then, as a separate step, made itself live. In the gap between the two, another upload finished and pruned: the first upload had *started* earlier, so it counted as old, and being ready but not yet live it was deleted. The first upload then failed to go live because its row was gone. The fix: `PublishDeployment` marks ready and activates in one transaction, so a deployment goes straight from `uploading` (never pruned) to live (never pruned). The handler also builds its response from data it already has instead of reading the row back. A staged upload (`?activate=false`) is ready but not live, so under very heavy concurrent uploads with a small limit it can be pruned as soon as it finishes; that follows the retention rule and is no longer an error. `TestConcurrentUploadsWithPruning` reproduces the race and now passes repeatedly under `-race`.
 
+**Site metadata belongs to the site, not to a deployment.** The brief asks for metadata about the site. The platform records some itself (when the site was created, which deployment is live, and each deployment's status, size and file count), and users can add a title and description when creating a site and change them later with `PATCH`. They live on the `sites` row rather than with each upload, so a new upload or a rollback never undoes a title change. `PATCH` updates only the fields sent: in Go, pointer fields tell "not sent" apart from "sent as empty", so `{"description": ""}` clears the description and leaves the title alone. The name can't be changed with `PATCH` (400), because it is part of every URL of the site. Titles are one line of up to 100 characters and descriptions up to 1,000 (counting characters, not bytes), and request bodies reject unknown fields, so a typo like `"titel"` is reported instead of silently ignored.
+
+**The schema migrates existing databases.** Adding the title and description columns meant databases created earlier already had a `sites` table without them, and `CREATE TABLE IF NOT EXISTS` doesn't change an existing table. On startup, the store checks the table's columns and adds any that are missing with `ALTER TABLE ... ADD COLUMN`, giving existing sites empty values. It's safe to run on every start. A full migration tool with numbered versions would be the next step if the schema kept changing.
+
 **Previews reuse the serving code.** `/p/{name}/{id}/` serves a specific deployment through the same `serveFromDir` as the live site, so it behaves identically. The id comes from the URL, so it is looked up in the database (and must be `ready`) before it is ever used in a folder path. Preview responses carry `X-Robots-Tag: noindex` to keep them out of search engines.
 
 **Sites are served under a path prefix, `/s/{name}/`.** This works on `localhost` with no DNS setup. Because the example sites use relative links (`style.css`, `images/sample1.jpg`), `/s/{name}` without a trailing slash redirects to `/s/{name}/`; otherwise the browser would resolve `style.css` to `/s/style.css` and the page would load unstyled. Subfolders get the same redirect. A real host would use a subdomain per site (`{name}.example.com`), which also isolates each site's cookies and scripts from the others.
@@ -151,9 +156,10 @@ The tests run at three levels: unit tests of single functions with no database o
 | `cmd/main_test.go` | The real server on a random port over real TCP: a site deployed over the network is still served after a restart, Ctrl+C lets an in-flight upload finish while refusing new connections, a client that stalls mid-request is disconnected, the API key is enforced over the network while sites stay public, the server refuses to start without a key, leftovers from a crash mid-upload are cleaned up on startup, and a bad address fails fast |
 | `services/recovery_test.go` | Startup recovery: only `uploading` deployments are marked failed, only `.tmp-` folders are removed, and a missing data folder is fine |
 | `services/store_test.go` | Each `Store` method on its own: duplicate names give `ErrAlreadyExists`, the deployment lifecycle (`uploading` → `ready`/`failed`), lists are newest first, per site, and `[]` when empty, and activation is refused for uploading, failed, other-site or unknown deployments without changing what's live |
-| `services/store_test.go` (deletion, pruning, publishing) | Publishing marks ready and, optionally, live in one step and only works on an `uploading` deployment of the same site; Deleting refuses the live deployment, one still uploading, other sites' and unknown ids; pruning keeps the newest N plus the live one, is a no-op with `keep = 0`, and is idempotent |
-| `services/names_test.go` | Site name rules (including `../etc`, `a/b`, capitals and the 63-character limit) and deployment id format, time ordering and uniqueness |
-| `services/db_test.go` | The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
+| `services/store_test.go` (deletion, pruning, publishing, site details) | Updating a site's details changes only the fields given and an empty string clears one; Publishing marks ready and, optionally, live in one step and only works on an `uploading` deployment of the same site; Deleting refuses the live deployment, one still uploading, other sites' and unknown ids; pruning keeps the newest N plus the live one, is a no-op with `keep = 0`, and is idempotent |
+| `services/names_test.go` | Title and description limits (one-line titles, character not byte counts), site name rules (including `../etc`, `a/b`, capitals and the 63-character limit) and deployment id format, time ordering and uniqueness |
+| `services/db_test.go` | Migrating a database with the original schema adds the title and description columns, keeps existing sites, and is safe to run twice; The database settings are really applied, foreign keys are enforced, and sites and the live deployment survive closing and reopening the database (a restart) |
+| `routes/api_test.go` (site details) | Creating with and without details, `PATCH` changing only what's sent, details surviving uploads and rollbacks, and 400s for renames, empty or unknown fields, non-JSON and over-long or multi-line titles, with nothing changed by a rejected request |
 | `routes/api_test.go` (deletion and pruning) | Over HTTP: deleting the live deployment is 409 and leaves the site up; deleting another removes its row, files and preview; uploads beyond the limit prune the oldest deployments and their files but never the live one, and rollback still works within the window |
 | `routes/concurrency_test.go` | 20 simultaneous uploads mixed with reads, duplicate site creation, promote/rollback switches, and 20 simultaneous uploads with a retention limit of 3 (overlapping prunes keep the limit, the site stays up, and every remaining deployment has its files); run with `-race` |
 | `routes/auth_test.go` | The header check on its own (scheme case-insensitive, key case-sensitive, no prefixes or extras), and over HTTP: Every management endpoint rejects a missing, wrong, malformed or wrong-scheme key with 401 and `WWW-Authenticate`; the correct key works (scheme case-insensitive); a rejected request changes nothing; sites and previews need no key; an empty configured key rejects everything |

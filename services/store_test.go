@@ -41,7 +41,7 @@ func readyDeployment(t *testing.T, s *Store, site string) string {
 
 func mustCreateSite(t *testing.T, s *Store, name string) {
 	t.Helper()
-	if _, err := s.CreateSite(name); err != nil {
+	if _, err := s.CreateSite(name, "", ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -49,15 +49,16 @@ func mustCreateSite(t *testing.T, s *Store, name string) {
 func TestStoreSites(t *testing.T) {
 	s := newStore(t)
 
-	site, err := s.CreateSite("demo")
+	site, err := s.CreateSite("demo", "Demo", "A test site")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if site.Name != "demo" || site.ActiveDeploymentID != nil || site.CreatedAt.IsZero() {
+	if site.Name != "demo" || site.Title != "Demo" || site.Description != "A test site" ||
+		site.ActiveDeploymentID != nil || site.CreatedAt.IsZero() {
 		t.Errorf("CreateSite returned %+v", site)
 	}
 
-	if _, err := s.CreateSite("demo"); !errors.Is(err, ErrAlreadyExists) {
+	if _, err := s.CreateSite("demo", "", ""); !errors.Is(err, ErrAlreadyExists) {
 		t.Errorf("duplicate CreateSite: err = %v, want ErrAlreadyExists", err)
 	}
 
@@ -65,7 +66,7 @@ func TestStoreSites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != "demo" || got.ActiveDeploymentID != nil {
+	if got.Name != "demo" || got.Title != "Demo" || got.Description != "A test site" || got.ActiveDeploymentID != nil {
 		t.Errorf("GetSite returned %+v", got)
 	}
 
@@ -364,5 +365,41 @@ func TestStorePublishDeployment(t *testing.T) {
 	}
 	if site, _ := s.GetSite("other"); site.ActiveDeploymentID != nil {
 		t.Error("a failed publish still changed the other site's live deployment")
+	}
+}
+
+func TestStoreUpdateSite(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.CreateSite("demo", "Old title", "Old description"); err != nil {
+		t.Fatal(err)
+	}
+	str := func(v string) *string { return &v }
+
+	// Only the description: the title is kept.
+	site, err := s.UpdateSite("demo", nil, str("New description"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if site.Title != "Old title" || site.Description != "New description" {
+		t.Errorf("after updating the description: %+v", site)
+	}
+
+	// Only the title.
+	if site, _ = s.UpdateSite("demo", str("New title"), nil); site.Title != "New title" || site.Description != "New description" {
+		t.Errorf("after updating the title: %+v", site)
+	}
+
+	// An empty string clears a field; nil leaves it alone.
+	if site, _ = s.UpdateSite("demo", nil, str("")); site.Description != "" || site.Title != "New title" {
+		t.Errorf("after clearing the description: %+v", site)
+	}
+
+	// The change is stored, not just returned.
+	if got, _ := s.GetSite("demo"); got.Title != "New title" || got.Description != "" {
+		t.Errorf("GetSite after updates: %+v", got)
+	}
+
+	if _, err := s.UpdateSite("missing", str("x"), nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown site: err = %v, want ErrNotFound", err)
 	}
 }

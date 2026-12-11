@@ -9,6 +9,7 @@ Built for the BigCommerce coding assignment; the original brief is in [ASSIGNMEN
 ## Features
 
 - **Upload** a zip and have it served at `/s/{site}/`
+- **Site details**: give each site a title and description, and change them any time
 - **Safe extraction**: blocks path traversal ("zip slip"), absolute paths and symlinks; caps file count and size (including zip bombs); handles macOS wrapper folders and `__MACOSX` junk
 - **Atomic deploys**: a deployment appears all at once or not at all
 - **Deployment history** with a status for every upload (`ready` or `failed`)
@@ -80,14 +81,19 @@ Run these from the project root while the server is running, in a terminal where
 # Every management request carries the key
 AUTH="Authorization: Bearer $API_KEY"
 
-# Create a site
-curl -H "$AUTH" -X POST localhost:8080/sites -d '{"name":"demo"}'
+# Create a site (title and description are optional)
+curl -H "$AUTH" -X POST localhost:8080/sites -d '{"name":"demo","title":"Demo Site","description":"My first site"}'
 
 # Deploy the simple example; it goes live immediately
 curl -H "$AUTH" -F file=@examples/simple-bundle.zip localhost:8080/sites/demo/deployments
 ```
 
 Open http://localhost:8080/s/demo/ to see the site. Viewing needs no key.
+
+```bash
+# Change the description later; fields you leave out keep their values
+curl -H "$AUTH" -X PATCH localhost:8080/sites/demo -d '{"description":"Now with a new description"}'
+```
 
 ### Stage, preview, promote and roll back
 
@@ -118,8 +124,9 @@ Every `/sites` endpoint requires `Authorization: Bearer <API key>` and returns *
 
 | Method | Path | Description | Key | Success | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/sites` | Create a site. Body: `{"name": "my-site"}` | yes | 201 | 400 invalid name, 409 name taken |
-| `GET` | `/sites/{name}` | Site details, including the active deployment id | yes | 200 | 404 |
+| `POST` | `/sites` | Create a site. Body: `{"name": "my-site", "title": "...", "description": "..."}`; title and description optional | yes | 201 | 400 invalid name or details, 409 name taken |
+| `GET` | `/sites/{name}` | Site details: title, description, active deployment id | yes | 200 | 404 |
+| `PATCH` | `/sites/{name}` | Change the title and/or description; omitted fields are kept | yes | 200 | 400 invalid details or attempt to rename, 404 |
 | `POST` | `/sites/{name}/deployments` | Upload a zip as multipart field `file`. Goes live unless `?activate=false` | yes | 201 | 400 invalid bundle, 404 unknown site, 413 too large |
 | `GET` | `/sites/{name}/deployments` | Deployment history, newest first | yes | 200 | 404 |
 | `POST` | `/sites/{name}/deployments/{id}/activate` | Make a ready deployment live (promote or roll back) | yes | 200 | 404 unknown deployment, 409 not ready |
@@ -127,7 +134,7 @@ Every `/sites` endpoint requires `Authorization: Bearer <API key>` and returns *
 | `GET` | `/s/{name}/{path}` | Serve the live site | no | 200 | 404 |
 | `GET` | `/p/{name}/{id}/{path}` | Preview a specific ready deployment | no | 200 | 404 |
 
-Site names are 1–63 characters of lowercase letters, digits and hyphens. API errors are JSON: `{"error": "..."}`.
+Site names are 1–63 characters of lowercase letters, digits and hyphens, and can't be changed because they are part of the site's URLs. Titles are one line of up to 100 characters; descriptions are up to 1,000 characters. API errors are JSON: `{"error": "..."}`.
 
 ### Example responses
 

@@ -72,3 +72,27 @@ func TestNewDeploymentIDUnique(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+func TestCheckSiteDetails(t *testing.T) {
+	cases := []struct {
+		name, title, description string
+		ok                       bool
+	}{
+		{"both set", "My Site", "A landing page", true},
+		{"both empty", "", "", true},
+		{"title at the limit", strings.Repeat("a", MaxTitleLength), "", true},
+		{"title over the limit", strings.Repeat("a", MaxTitleLength+1), "", false},
+		{"title with a newline", "line one\nline two", "", false},
+		{"title with a carriage return", "a\rb", "", false},
+		{"description over several lines", "", "first line\nsecond line", true},
+		// Lengths count characters: 1000 two-byte characters are allowed.
+		{"description at the limit", "", strings.Repeat("é", MaxDescriptionLength), true},
+		{"description over the limit", "", strings.Repeat("é", MaxDescriptionLength+1), false},
+	}
+	for _, tc := range cases {
+		msg := CheckSiteDetails(tc.title, tc.description)
+		if ok := msg == ""; ok != tc.ok {
+			t.Errorf("%s: CheckSiteDetails = %q, want ok=%v", tc.name, msg, tc.ok)
+		}
+	}
+}
