@@ -2,15 +2,48 @@
 
 A backend for hosting static websites: upload a zip of pre-built HTML/CSS/JS, store each upload as a deployment, and serve the live one in a browser.
 
+## Scope
+
+I built the assignment in two phases, and the commit history shows them in order.
+
+**1. The core: what the brief asks for.** Upload a zip, extract it safely, track deployments and site metadata, and serve the live site, plus the two extras the brief suggests: preview URLs and rollback. This is the heart of the submission:
+
+| Feature | Where |
+| --- | --- |
+| Sites and deployments in SQLite | `services/store.go`, `models/models.go` |
+| Safe zip extraction | `services/storage.go` |
+| Upload and site endpoints | `routes/sites.go` |
+| Serving the live site, with caching that survives rollback | `routes/serve.go` |
+| Deployment history, previews and rollback | `routes/deployments.go` |
+| Tests for all of the above | `services/storage_test.go`, `routes/serve_test.go`, `routes/api_test.go` |
+
+**2. Hardening: beyond the brief.** Once the core worked end to end, I went back over the "known limitations" and closed the ones a real hosting service couldn't ship with, one commit each:
+
+- An API key for deploying and managing sites (viewing stays public)
+- Retention: each site keeps its newest 10 deployments plus the live one, and deployments can be deleted
+- Recovery from uploads interrupted by a crash
+- Server timeouts and graceful shutdown
+- Explicit SQLite settings, with concurrency tests run under the race detector
+- Request logging with status, duration and request ids
+- Unit tests for the store and helpers, end-to-end tests against a real server, and CI on every push
+
+Testing this phase was worthwhile in itself: a stress test of concurrent uploads found a real race between pruning and publishing, described under Decisions.
+
+**Not built, on purpose.** Per-site subdomains, a health-check endpoint, a Docker image and gzip compression would all help in production, but none changes what the brief evaluates, and each is more surface to get wrong. They're under "With more time". Uploads must also contain pre-built output: the server never runs `npm install` or any other user code, because building untrusted projects safely needs sandboxing that is a project of its own.
+
 ## Architecture
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Entry point | `cmd/main.go` | Opens the database, creates the store, registers routes |
+| Entry point | `cmd/main.go` | Flags, startup recovery, timeouts, graceful shutdown; wires everything together |
 | Models | `models/models.go` | `Site` and `Deployment` data shapes, deployment statuses |
-| Store | `services/store.go` | All database access; handlers never write SQL |
-| Routes | `routes/` | HTTP handlers |
-| Middleware | `middleware/` | Request logging |
+| Database | `services/db.go`, `services/store.go` | Opening SQLite with the right settings; all SQL (handlers never write any) |
+| Disk storage | `services/storage.go` | Safe extraction into `data/{site}/{id}/`, removing deployments and leftovers |
+| HTTP API | `routes/sites.go`, `routes/deployments.go`, `routes/auth.go` | Site, upload, history, activate and delete endpoints; the API key check |
+| Serving | `routes/serve.go` | Live sites at `/s/` and previews at `/p/` |
+| Middleware | `middleware/` | Request logging with request ids |
+
+A request flows through the layers in one direction: middleware → routes → services → SQLite and disk. Routes decide what HTTP status to return; services know nothing about HTTP.
 
 Data lives in two places:
 
@@ -130,10 +163,6 @@ The API tests use the real router, database and storage in a temp folder, so the
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request on a fresh Ubuntu machine: it checks `gofmt`, runs `go vet`, and runs every test with the race detector, using the Go version from `go.mod`. This proves the project builds and passes outside my machine, on Linux as well as macOS.
 
-## Scope
-
-Uploads must contain pre-built static output. The server never runs `npm install` or any other user code.
-
 ## Trade-offs and known limitations
 
 | Choice | What it buys | What it costs |
@@ -165,3 +194,6 @@ Uploads must contain pre-built static output. The server never runs `npm install
 - A subdomain per site (`{name}.example.com`) to isolate sites from each other, then custom domains
 - Single-page-app fallback (serve `index.html` for unknown paths) as a per-site setting
 - Long-lived caching for fingerprinted assets (e.g. `app.3f9a2c.js`)
+- A `/healthz` endpoint that checks the database, for load balancers and container platforms
+- A Docker image, so running the project doesn't need a local C compiler for the SQLite driver
+- Gzip compression of HTML, CSS and JavaScript responses
