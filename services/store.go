@@ -25,22 +25,18 @@ var (
 
 var siteNameRe = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
 
-// ValidSiteName allows only lowercase letters, digits and hyphens,
-// so a site name can never contain "/" or ".." and escape its folder on disk.
+// ValidSiteName allows lowercase letters, digits and hyphens, so a name can't escape its folder.
 func ValidSiteName(name string) bool {
 	return siteNameRe.MatchString(name)
 }
 
-// Limits on the user-provided site details. They keep a site record small and
-// stop the API from being used to store arbitrary amounts of text.
+// Limits on user-provided site details, to keep site records small.
 const (
 	MaxTitleLength       = 100
 	MaxDescriptionLength = 1000
 )
 
-// CheckSiteDetails returns why a title or description is invalid, as a message
-// for the API client, or "" if both are fine. Lengths count characters, not
-// bytes, so "café" is 4 long.
+// CheckSiteDetails returns why a title or description is invalid, or "" if fine (lengths in characters).
 func CheckSiteDetails(title, description string) string {
 	if utf8.RuneCountInString(title) > MaxTitleLength {
 		return fmt.Sprintf("title must be at most %d characters", MaxTitleLength)
@@ -54,8 +50,7 @@ func CheckSiteDetails(title, description string) string {
 	return ""
 }
 
-// NewDeploymentID returns an id like "20261210T150405-a1b2c3d4":
-// sortable by time, with a random suffix so two uploads in the same second don't clash.
+// NewDeploymentID returns a time-sortable id like "20261210T150405-a1b2c3d4".
 func NewDeploymentID() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
@@ -97,9 +92,7 @@ CREATE TABLE IF NOT EXISTS deployments (
 		return err
 	}
 
-	// Databases created before sites had a title and description already have
-	// a sites table, and CREATE TABLE IF NOT EXISTS leaves it untouched, so add
-	// the new columns to it. Existing sites get empty values.
+	// Add the title and description columns to databases created before they existed.
 	for _, col := range []string{"title", "description"} {
 		if err := s.addColumnIfMissing("sites", col, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -108,8 +101,7 @@ CREATE TABLE IF NOT EXISTS deployments (
 	return nil
 }
 
-// addColumnIfMissing adds a column to an existing table unless it's already
-// there, so migrate can run safely on every startup.
+// addColumnIfMissing adds a column only if it's missing, so migrate is safe on every start.
 func (s *Store) addColumnIfMissing(table, column, definition string) error {
 	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
 	if err != nil {
@@ -134,9 +126,7 @@ func (s *Store) addColumnIfMissing(table, column, definition string) error {
 	return err
 }
 
-// CreateSite inserts a new site with an optional title and description.
-// It returns ErrAlreadyExists if the name is taken. ON CONFLICT DO NOTHING
-// makes the duplicate check and the insert one atomic step.
+// CreateSite inserts a site or returns ErrAlreadyExists; the check and insert are one atomic step.
 func (s *Store) CreateSite(name, title, description string) (*models.Site, error) {
 	site := &models.Site{Name: name, Title: title, Description: description, CreatedAt: time.Now().UTC()}
 	res, err := s.db.Exec(
@@ -167,10 +157,7 @@ func (s *Store) GetSite(name string) (*models.Site, error) {
 	return &site, nil
 }
 
-// UpdateSite changes a site's title and/or description. A nil pointer leaves
-// that field as it is, so callers update only what they were given (PATCH).
-// The name can't be changed: it's part of every URL of the site.
-// Returns ErrNotFound for an unknown site.
+// UpdateSite changes the title and/or description; a nil pointer leaves that field unchanged.
 func (s *Store) UpdateSite(name string, title, description *string) (*models.Site, error) {
 	// COALESCE(NULL, title) keeps the current value when a field wasn't given.
 	res, err := s.db.Exec(
@@ -210,14 +197,7 @@ func (s *Store) MarkDeploymentReady(id string, fileCount int, sizeBytes int64) e
 	return err
 }
 
-// PublishDeployment finishes an upload: it marks the deployment ready and, if
-// activate is true, makes it the site's live deployment, in one transaction.
-//
-// Doing both at once matters when uploads overlap. A deployment that is
-// "uploading" or live is never pruned, but one that is ready and not yet live
-// can be. With two separate steps, another upload's prune could delete this
-// deployment in the gap between them. In one transaction there is no gap.
-// Returns ErrNotFound if the deployment isn't an "uploading" one of this site.
+// PublishDeployment marks a deployment ready and optionally live in one transaction, so a concurrent prune can't delete it in between.
 func (s *Store) PublishDeployment(siteName, id string, fileCount int, sizeBytes int64, activate bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -251,10 +231,7 @@ func (s *Store) MarkDeploymentFailed(id string) error {
 	return err
 }
 
-// FailInterruptedUploads marks every deployment still "uploading" as "failed"
-// and returns how many it changed. Call it only at startup, before the server
-// accepts requests: then no upload can really be in progress, so any
-// "uploading" row was left behind by a crash or a kill mid-upload.
+// FailInterruptedUploads marks leftover "uploading" deployments as failed; call it only at startup.
 func (s *Store) FailInterruptedUploads() (int64, error) {
 	res, err := s.db.Exec(
 		`UPDATE deployments SET status = ? WHERE status = ?`,
@@ -265,13 +242,7 @@ func (s *Store) FailInterruptedUploads() (int64, error) {
 	return res.RowsAffected()
 }
 
-// DeleteDeployment removes a deployment's row. It refuses the site's live
-// deployment (ErrDeploymentLive) and one still uploading
-// (ErrDeploymentInProgress), and returns ErrNotFound for an unknown id.
-//
-// The "not live" check and the delete are one SQL statement, so a concurrent
-// rollback can't make the deployment live between the check and the delete.
-// The caller removes the files afterwards (see Storage.RemoveDeployment).
+// DeleteDeployment removes a deployment's row, refusing the live one; the check and delete are one statement.
 func (s *Store) DeleteDeployment(siteName, id string) error {
 	res, err := s.db.Exec(`
 		DELETE FROM deployments
@@ -298,10 +269,7 @@ func (s *Store) DeleteDeployment(siteName, id string) error {
 	return ErrDeploymentLive
 }
 
-// PruneDeployments deletes a site's old deployments, keeping the newest keep
-// deployments plus the live one (which may be older, after a rollback).
-// Deployments still uploading are skipped. It returns the ids it deleted so the
-// caller can remove their files. keep <= 0 keeps everything.
+// PruneDeployments deletes all but the newest keep deployments (and the live one) and returns their ids.
 func (s *Store) PruneDeployments(siteName string, keep int) ([]string, error) {
 	if keep <= 0 {
 		return nil, nil
@@ -367,9 +335,7 @@ func (s *Store) ListDeployments(siteName string) ([]models.Deployment, error) {
 	return list, rows.Err()
 }
 
-// SetActiveDeployment makes a deployment live (used for deploys and rollbacks).
-// It only succeeds if that deployment belongs to the site and is "ready";
-// otherwise it returns ErrNotFound and nothing changes.
+// SetActiveDeployment makes a ready deployment of this site live, or returns ErrNotFound.
 func (s *Store) SetActiveDeployment(siteName, id string) error {
 	res, err := s.db.Exec(`
 		UPDATE sites SET active_deployment_id = ?

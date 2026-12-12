@@ -6,9 +6,7 @@ import (
 	"strings"
 )
 
-// requireAPIKey wraps a management handler so it only runs for requests that
-// send the API key as "Authorization: Bearer <key>". Viewing sites (/s/, /p/)
-// is never wrapped: visitors don't need a key, only people who deploy.
+// requireAPIKey runs next only if the request sends "Authorization: Bearer <key>"; viewing sites needs no key.
 func (a *API) requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !a.validAPIKey(r.Header.Get("Authorization")) {
@@ -32,8 +30,6 @@ func (a *API) validAPIKey(header string) bool {
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return false
 	}
-	// A normal == stops at the first differing byte, so response timing would
-	// leak how much of a guess was right. ConstantTimeCompare takes the same
-	// time however much matches.
+	// Compare in constant time, so response timing can't reveal how much of a guess was right.
 	return subtle.ConstantTimeCompare([]byte(token), []byte(a.APIKey)) == 1
 }

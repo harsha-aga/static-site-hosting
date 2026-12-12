@@ -8,9 +8,7 @@ import (
 	"static-site-hosting/models"
 )
 
-// Unit tests for Store: each method on its own, against a fresh SQLite file.
-// The HTTP tests in routes/ exercise the same rules end to end; these pin
-// them down at the layer that enforces them.
+// Unit tests for each Store method, against a fresh SQLite file.
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
@@ -125,8 +123,7 @@ func TestStoreListDeployments(t *testing.T) {
 	mustCreateSite(t, s, "demo")
 	mustCreateSite(t, s, "other")
 
-	// A site with no deployments gives an empty list, not nil, so the API
-	// returns [] rather than null.
+	// No deployments gives an empty list, not nil, so the API returns [] rather than null.
 	list, err := s.ListDeployments("demo")
 	if err != nil {
 		t.Fatal(err)

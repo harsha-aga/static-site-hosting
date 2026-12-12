@@ -11,8 +11,7 @@ import (
 	"strings"
 )
 
-// ErrInvalidBundle means the uploaded zip was rejected (unsafe, too big, or not a site).
-// Handlers turn it into HTTP 400; any other error is a server problem (500).
+// ErrInvalidBundle means the zip was rejected (400); any other error is a server problem (500).
 var ErrInvalidBundle = errors.New("invalid bundle")
 
 const (
@@ -36,15 +35,12 @@ func (s *Storage) DeploymentDir(site, id string) string {
 	return filepath.Join(s.Root, site, id)
 }
 
-// RemoveDeployment deletes a deployment's files. Removing a folder that
-// doesn't exist (e.g. a failed upload never had one) is not an error.
+// RemoveDeployment deletes a deployment's files; a missing folder is not an error.
 func (s *Storage) RemoveDeployment(site, id string) error {
 	return os.RemoveAll(s.DeploymentDir(site, id))
 }
 
-// RemoveTempDirs deletes leftover ".tmp-" folders from uploads that were
-// interrupted mid-extraction, and returns how many it removed. Like
-// Store.FailInterruptedUploads, call it only at startup.
+// RemoveTempDirs deletes ".tmp-" folders left by interrupted uploads; call it only at startup.
 func (s *Storage) RemoveTempDirs() (int, error) {
 	sites, err := os.ReadDir(s.Root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -86,11 +82,7 @@ type bundleFile struct {
 	rel   string // slash-separated, relative to the site root
 }
 
-// Extract unpacks the zip at zipPath into the deployment's folder.
-//
-// It is atomic: files are written to a hidden temp folder and only renamed
-// into place once everything succeeded, so a half-extracted site never exists
-// at the final path. On any error the temp folder is removed.
+// Extract unzips into a temp folder and renames it into place, so a half-extracted site never goes live.
 func (s *Storage) Extract(zipPath, site, id string) (ExtractResult, error) {
 	var result ExtractResult
 
@@ -138,8 +130,7 @@ func (s *Storage) Extract(zipPath, site, id string) (ExtractResult, error) {
 	return result, nil
 }
 
-// plan validates every entry and decides where each file goes, before anything
-// is written to disk. Rejecting up front means a bad zip writes nothing.
+// plan checks every entry before anything is written, so a bad zip writes nothing.
 func (s *Storage) plan(entries []*zip.File) ([]bundleFile, error) {
 	var files []bundleFile
 
@@ -159,8 +150,7 @@ func (s *Storage) plan(entries []*zip.File) ([]bundleFile, error) {
 		}
 
 		clean := path.Clean(name)
-		// filepath.IsLocal rejects absolute paths, "..", and empty names:
-		// the "zip slip" attack, where "../../x" escapes the target folder.
+		// IsLocal rejects absolute paths and ".." (the "zip slip" attack).
 		if !filepath.IsLocal(filepath.FromSlash(clean)) {
 			return nil, fmt.Errorf("%w: unsafe path %q", ErrInvalidBundle, e.Name)
 		}
@@ -195,9 +185,7 @@ func isJunk(name string) bool {
 	return strings.HasPrefix(base, "._") || base == ".DS_Store" || base == "Thumbs.db"
 }
 
-// stripWrapperDir handles zips made by compressing a folder: every file sits
-// under one top-level folder (e.g. "simple-bundle/index.html"). If all files
-// share that first folder, it is removed so index.html lands at the root.
+// stripWrapperDir drops a top-level folder shared by every file, so index.html lands at the root.
 func stripWrapperDir(files []bundleFile) []bundleFile {
 	if len(files) == 0 {
 		return files
@@ -220,15 +208,11 @@ func stripWrapperDir(files []bundleFile) []bundleFile {
 	return files
 }
 
-// writeEntry copies one zip entry to disk and returns the bytes written.
-// It never writes more than budget bytes, so a "zip bomb" (a tiny zip that
-// expands to gigabytes) is stopped while copying. The size the zip header
-// claims is not trusted, because it can lie.
+// writeEntry copies one file, stopping at budget bytes so a zip bomb is caught while copying.
 func writeEntry(f bundleFile, dir string, budget int64) (int64, error) {
 	dest := filepath.Join(dir, filepath.FromSlash(f.rel))
 
-	// Belt and braces: even after the IsLocal check, confirm the final path
-	// is still inside the deployment folder.
+	// Double-check the final path is still inside the deployment folder.
 	if !strings.HasPrefix(dest, dir+string(os.PathSeparator)) {
 		return 0, fmt.Errorf("%w: unsafe path %q", ErrInvalidBundle, f.entry.Name)
 	}
@@ -242,8 +226,7 @@ func writeEntry(f bundleFile, dir string, budget int64) (int64, error) {
 	}
 	defer src.Close()
 
-	// O_EXCL: two entries with the same path is a malformed zip; refuse it
-	// rather than letting the second silently overwrite the first.
+	// O_EXCL refuses duplicate entries instead of letting one overwrite another.
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {

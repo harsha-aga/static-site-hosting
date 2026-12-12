@@ -146,10 +146,7 @@ func TestServeFromDirCannotEscape(t *testing.T) {
 	}
 }
 
-// TestServeRollbackIsNotCached reproduces the rollback caching bug: after a
-// browser has cached the newer deployment, switching back to an older one
-// (whose files have older timestamps) must still return the older content,
-// not 304 Not Modified.
+// TestServeRollbackIsNotCached checks a rollback to older files never gets a stale 304.
 func TestServeRollbackIsNotCached(t *testing.T) {
 	oldDir, newDir := t.TempDir(), t.TempDir()
 	writeFiles(t, oldDir, map[string]string{"index.html": "old version"})
@@ -197,8 +194,7 @@ func TestServeRollbackIsNotCached(t *testing.T) {
 		t.Errorf("after rollback: body = %q, want old version", body)
 	}
 
-	// 4. A browser that cached a response from before this fix sends only
-	// If-Modified-Since. It must still get the rolled-back content.
+	// 4. A browser that sends only If-Modified-Since must still get the rolled-back content.
 	rr = serve(oldDir, "old", http.Header{
 		"If-Modified-Since": {time.Now().UTC().Format(http.TimeFormat)},
 	})

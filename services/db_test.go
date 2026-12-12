@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// TestOpenDBSettings asks SQLite itself whether each setting OpenDB relies on
-// is really on, rather than trusting the connection string.
+// TestOpenDBSettings asks SQLite itself whether each setting is really on.
 func TestOpenDBSettings(t *testing.T) {
 	db, err := OpenDB(filepath.Join(t.TempDir(), "nested", "app.db"))
 	if err != nil {
@@ -53,8 +52,7 @@ func TestForeignKeysEnforced(t *testing.T) {
 	}
 }
 
-// TestDataSurvivesReopen closes the database and opens it again, as a server
-// restart does, and checks sites and the live deployment are still there.
+// TestDataSurvivesReopen checks sites and the live deployment survive a restart.
 func TestDataSurvivesReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 
@@ -100,9 +98,7 @@ func TestDataSurvivesReopen(t *testing.T) {
 	}
 }
 
-// TestMigrateAddsSiteDetailColumns opens a database created before sites had a
-// title and description (the original schema) and checks NewStore adds the
-// columns without losing existing data, and that running it again is harmless.
+// TestMigrateAddsSiteDetailColumns checks an old database gains the new columns without losing data.
 func TestMigrateAddsSiteDetailColumns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := OpenDB(path)

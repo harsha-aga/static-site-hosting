@@ -20,23 +20,18 @@ import (
 	"static-site-hosting/services"
 )
 
-// config holds everything the server needs. Tests build their own, with temp
-// folders and a random port, and run the exact same code as production.
+// config holds the server's settings; tests build their own with temp folders and a random port.
 type config struct {
 	Addr    string // address to listen on, e.g. ":8080"
 	DBPath  string // SQLite database file
 	DataDir string // folder holding each deployment's files
 	APIKey  string // required on management requests; see routes/auth.go
-	// KeepDeployments is how many recent deployments each site keeps for
-	// rollback (plus the live one); 0 keeps everything.
+	// KeepDeployments is how many recent deployments each site keeps (plus the live one); 0 keeps all.
 	KeepDeployments int
 
-	// ReadHeaderTimeout closes connections that send their request headers too
-	// slowly. Without it, a client can hold a connection open forever by
-	// trickling bytes ("Slowloris"), and enough of them exhaust the server.
+	// ReadHeaderTimeout drops clients that send headers too slowly (the "Slowloris" attack).
 	ReadHeaderTimeout time.Duration
-	// ReadTimeout and WriteTimeout bound a whole request. They are generous
-	// because an upload can be up to 50 MB on a slow connection.
+	// ReadTimeout and WriteTimeout are generous because a 50 MB upload can be slow.
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 	// IdleTimeout closes keep-alive connections that sit unused.
@@ -64,8 +59,7 @@ func main() {
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "address to listen on")
 	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database file")
 	flag.StringVar(&cfg.DataDir, "data", cfg.DataDir, "folder for deployment files")
-	// Prefer the API_KEY environment variable: a flag's value is visible to
-	// other users on the machine in the process list (ps).
+	// Prefer the API_KEY env var: flag values are visible to other users in the process list.
 	flag.StringVar(&cfg.APIKey, "api-key", os.Getenv("API_KEY"), "API key for the management endpoints (default: $API_KEY)")
 	flag.IntVar(&cfg.KeepDeployments, "keep", cfg.KeepDeployments, "recent deployments to keep per site, plus the live one (0 = keep all)")
 	flag.Parse()
@@ -76,8 +70,7 @@ func main() {
 		log.Printf("No API key set (API_KEY or -api-key). Generated one for this run:\n\n    %s\n", cfg.APIKey)
 	}
 
-	// Ctrl+C (SIGINT) or a stop request from a process manager (SIGTERM)
-	// cancels ctx, which starts a graceful shutdown.
+	// Ctrl+C or SIGTERM cancels ctx, which starts a graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -86,18 +79,13 @@ func main() {
 	}
 }
 
-// run starts the server and blocks until ctx is cancelled, then shuts down
-// gracefully. ready, if not nil, is called with the address once the server
-// is listening (tests use it to learn the random port).
+// run starts the server, calls ready with its address, and shuts down gracefully when ctx is cancelled.
 func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	if cfg.APIKey == "" {
 		return errors.New("an API key is required")
 	}
 
-	// The starter deleted the database on every start. It is now kept, because the
-	// site files on disk also persist and a hosting platform should survive restarts.
-	// OpenDB creates the db folder if needed and applies the SQLite settings
-	// (foreign keys, busy timeout, WAL); the tests use the same function.
+	// Keep the database across restarts (the starter deleted it); OpenDB applies the SQLite settings.
 	db, err := services.OpenDB(cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("opening database: %w", err)
@@ -111,8 +99,7 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	}
 	storage := services.NewStorage(cfg.DataDir)
 
-	// Recover from a previous crash before accepting requests: no upload can
-	// be running yet, so leftovers are from uploads that were interrupted.
+	// Clean up after a previous crash before accepting any requests.
 	if err := recoverInterruptedUploads(store, storage); err != nil {
 		return fmt.Errorf("recovering interrupted uploads: %w", err)
 	}
@@ -149,9 +136,7 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	case <-ctx.Done():
 	}
 
-	// Graceful shutdown: stop accepting new connections, let requests already
-	// in progress (such as an upload) finish, then close. Requests still running
-	// after ShutdownTimeout are cut off.
+	// Graceful shutdown: refuse new connections and let in-flight requests finish, up to ShutdownTimeout.
 	log.Println("Shutting down: finishing in-flight requests...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
@@ -165,9 +150,7 @@ func run(ctx context.Context, cfg config, ready func(addr string)) error {
 	return nil
 }
 
-// recoverInterruptedUploads marks deployments stuck at "uploading" as failed
-// and deletes half-written temp folders, so the history is honest and no
-// partial files are left on disk.
+// recoverInterruptedUploads marks stuck "uploading" deployments failed and deletes half-written temp folders.
 func recoverInterruptedUploads(store *services.Store, storage *services.Storage) error {
 	failed, err := store.FailInterruptedUploads()
 	if err != nil {

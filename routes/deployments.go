@@ -9,8 +9,7 @@ import (
 	"static-site-hosting/services"
 )
 
-// deploymentView is a deployment as the API returns it, with two extra fields:
-// whether it is the site's live deployment, and where to preview it.
+// deploymentView is a deployment plus whether it's live and its preview URL.
 type deploymentView struct {
 	models.Deployment
 	Active     bool   `json:"active"`
@@ -44,10 +43,7 @@ func (a *API) ListDeployments(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, views)
 }
 
-// ActivateDeployment handles POST /sites/{name}/deployments/{id}/activate.
-// It makes an existing ready deployment live: a rollback to an older version,
-// or promoting one that was uploaded with ?activate=false. No files are copied;
-// only the site's pointer changes, so it is instant.
+// ActivateDeployment makes a ready deployment live (rollback or promote) by moving the site's pointer; no files are copied.
 func (a *API) ActivateDeployment(w http.ResponseWriter, r *http.Request) {
 	site, ok := a.lookupSite(w, r)
 	if !ok {
@@ -73,8 +69,7 @@ func (a *API) ActivateDeployment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newDeploymentView(*d, &d.ID))
 }
 
-// DeleteDeployment handles DELETE /sites/{name}/deployments/{id}.
-// The live deployment can't be deleted (409): activate another one first.
+// DeleteDeployment removes a deployment; the live one can't be deleted (409).
 func (a *API) DeleteDeployment(w http.ResponseWriter, r *http.Request) {
 	site, ok := a.lookupSite(w, r)
 	if !ok {
@@ -97,18 +92,14 @@ func (a *API) DeleteDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The row is deleted first, then the files. If removing the files fails,
-	// the result is an unused folder on disk, which is harmless; the reverse
-	// order could leave a "ready" deployment whose files are gone.
+	// Row first, then files: a failed removal only leaves an unused folder, never a "ready" row with no files.
 	if err := a.Storage.RemoveDeployment(site.Name, id); err != nil {
 		log.Printf("deployment %s deleted, but removing its files failed: %v", id, err)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// pruneDeployments deletes a site's deployments beyond the retention limit,
-// rows first and then files. A failure is logged, not returned: the upload
-// that triggered it has already succeeded.
+// pruneDeployments deletes deployments beyond the retention limit; failures are logged, since the upload already succeeded.
 func (a *API) pruneDeployments(site string) {
 	ids, err := a.Store.PruneDeployments(site, a.KeepDeployments)
 	if err != nil {
@@ -124,16 +115,14 @@ func (a *API) pruneDeployments(site string) {
 	}
 }
 
-// PreviewDeployment handles GET /p/{name}/{id}/{path...}: it serves any ready
-// deployment of a site, live or not, so it can be checked before going live.
+// PreviewDeployment serves any ready deployment, live or not, at /p/{name}/{id}/.
 func (a *API) PreviewDeployment(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !services.ValidSiteName(name) {
 		http.NotFound(w, r)
 		return
 	}
-	// The id comes from the URL, so it must match a real deployment in the
-	// database before it is used as part of a folder path.
+	// Check the id exists in the database before using it in a folder path.
 	d, err := a.Store.GetDeployment(name, r.PathValue("id"))
 	if errors.Is(err, services.ErrNotFound) {
 		http.NotFound(w, r)
@@ -152,8 +141,7 @@ func (a *API) PreviewDeployment(w http.ResponseWriter, r *http.Request) {
 	serveFromDir(w, r, a.Storage.DeploymentDir(name, d.ID), r.PathValue("path"), d.ID)
 }
 
-// lookupSite reads {name} from the URL and loads the site, writing a 404 or
-// 500 response itself when it can't. ok is false when a response was written.
+// lookupSite loads the site named in the URL, writing a 404 or 500 itself if it can't (then ok is false).
 func (a *API) lookupSite(w http.ResponseWriter, r *http.Request) (site *models.Site, ok bool) {
 	name := r.PathValue("name")
 	if !services.ValidSiteName(name) {

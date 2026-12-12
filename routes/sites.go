@@ -13,12 +13,10 @@ import (
 	"static-site-hosting/services"
 )
 
-// DefaultKeepDeployments is how many recent deployments each site keeps for
-// rollback; older ones are deleted after each successful upload.
+// DefaultKeepDeployments is how many recent deployments each site keeps for rollback.
 const DefaultKeepDeployments = 10
 
-// DefaultMaxUploadBytes caps the size of an uploaded zip (compressed).
-// The uncompressed size is capped separately by services.Storage.
+// DefaultMaxUploadBytes caps the zip upload; the unzipped size is capped in services.Storage.
 const DefaultMaxUploadBytes = 50 << 20 // 50 MB
 
 // API holds what the site and deployment handlers need.
@@ -26,11 +24,9 @@ type API struct {
 	Store          *services.Store
 	Storage        *services.Storage
 	MaxUploadBytes int64
-	// APIKey must be sent as "Authorization: Bearer <key>" on every /sites
-	// request. Serving sites to visitors needs no key.
+	// APIKey is required as "Authorization: Bearer <key>" on /sites routes; viewing sites needs no key.
 	APIKey string
-	// KeepDeployments is how many recent deployments a site keeps, plus the
-	// live one; 0 keeps everything.
+	// KeepDeployments is how many recent deployments a site keeps, plus the live one; 0 keeps all.
 	KeepDeployments int
 }
 
@@ -44,8 +40,7 @@ func NewAPI(store *services.Store, storage *services.Storage, apiKey string) *AP
 	}
 }
 
-// Register adds the API routes to the mux.
-// Go 1.22+ patterns match on method and capture {name} for r.PathValue.
+// Register adds the routes; each pattern matches a method and captures {name} for r.PathValue.
 func (a *API) Register(mux *http.ServeMux) {
 	// Management API: requires the API key.
 	auth := a.requireAPIKey
@@ -68,10 +63,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /p/{name}/{id}/{path...}", a.PreviewDeployment)
 }
 
-// CreateSite handles POST /sites with a JSON body like
-// {"name": "my-site", "title": "My Site", "description": "..."}.
-// Only name is required; title and description describe the site and can be
-// changed later with PATCH.
+// CreateSite handles POST /sites; only "name" is required, title and description are optional.
 func (a *API) CreateSite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name        string `json:"name"`
@@ -103,9 +95,7 @@ func (a *API) CreateSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, site)
 }
 
-// UpdateSite handles PATCH /sites/{name}: it changes the title and/or
-// description. Fields left out of the body keep their current values. The
-// name can't be changed, because it is part of every URL of the site.
+// UpdateSite handles PATCH /sites/{name}, changing only the fields sent; the name can't change.
 func (a *API) UpdateSite(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !services.ValidSiteName(name) {
@@ -113,8 +103,7 @@ func (a *API) UpdateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pointers tell "not sent" (nil) apart from "sent as empty" (""), so
-	// {"description": ""} clears the description but leaves the title alone.
+	// Pointers tell "not sent" (nil) from "sent empty" (""), so {"description": ""} clears it.
 	var req struct {
 		Name        *string `json:"name"`
 		Title       *string `json:"title"`
@@ -157,9 +146,7 @@ func (a *API) UpdateSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, site)
 }
 
-// decodeJSON reads a small JSON request body into v. Unknown fields are
-// rejected, so a typo such as "titel" is reported instead of silently ignored.
-// On failure it writes a 400 with usage and returns false.
+// decodeJSON reads a small JSON body, rejects unknown fields (typos), and writes a 400 on failure.
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any, usage string) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // site details never need more than 1 MB
 	dec := json.NewDecoder(r.Body)
@@ -190,13 +177,7 @@ func (a *API) GetSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, site)
 }
 
-// CreateDeployment handles POST /sites/{name}/deployments with a multipart
-// form field "file" holding the zip. A successful upload goes live right away.
-//
-// Order of work: check the site exists, save the upload to a temp file,
-// record the deployment as "uploading", extract it, then mark it "ready"
-// and make it the active deployment. If extraction fails the deployment is
-// kept as "failed", so the history shows the attempt.
+// CreateDeployment handles a zip upload: record it, extract it, then mark it ready and live (or failed).
 func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !services.ValidSiteName(name) {
@@ -269,20 +250,16 @@ func (a *API) CreateDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ?activate=false uploads without going live, so the deployment can be
-	// checked at its preview URL first and activated later.
+	// ?activate=false stores the deployment without going live, so it can be previewed first.
 	activate := r.URL.Query().Get("activate") != "false"
 
-	// Mark ready and (usually) go live in one step, so a concurrent upload's
-	// pruning can never delete this deployment in between. See PublishDeployment.
+	// Mark ready and go live in one transaction, so a concurrent prune can't delete it in between.
 	if err := a.Store.PublishDeployment(name, id, result.FileCount, result.SizeBytes, activate); err != nil {
 		serverError(w, err)
 		return
 	}
 
-	// Build the response from what we already know instead of reading the row
-	// back: with ?activate=false and a small retention limit, a concurrent
-	// prune may already have removed it, which isn't an error for this upload.
+	// Build the response from known values; a concurrent prune may already have removed the row.
 	deployment.Status = models.StatusReady
 	deployment.FileCount = result.FileCount
 	deployment.SizeBytes = result.SizeBytes
@@ -307,8 +284,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// serverError logs the real cause but tells the client only that something
-// went wrong, so internal details (paths, SQL) never leak in responses.
+// serverError logs the real cause but sends only a generic 500, so internals never leak.
 func serverError(w http.ResponseWriter, err error) {
 	log.Printf("internal error: %v", err)
 	writeError(w, http.StatusInternalServerError, "internal server error")

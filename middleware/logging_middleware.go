@@ -8,12 +8,7 @@ import (
 	"time"
 )
 
-// LoggingMiddleware logs one line per request after it finishes, e.g.
-//
-//	GET /s/demo/ 200 1.2ms 780B id=3f9a2c1d
-//
-// It also sends the id back in an X-Request-ID header, so a request a user
-// reports (from their browser's network tab or curl -i) can be found in the logs.
+// LoggingMiddleware logs each request (e.g. "GET /s/demo/ 200 1.2ms 780B id=3f9a2c1d") and returns the id in X-Request-ID.
 func LoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -28,8 +23,7 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder wraps a ResponseWriter to remember the status code and how
-// many body bytes were written, which the standard ResponseWriter doesn't expose.
+// statusRecorder remembers the status code and body size, which ResponseWriter doesn't expose.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -60,14 +54,12 @@ func (r *statusRecorder) Status() int {
 	return r.status
 }
 
-// Unwrap lets http.ResponseController reach the underlying writer, so
-// features like flushing and deadlines keep working through the wrapper.
+// Unwrap lets http.ResponseController reach the real writer, for flushing and deadlines.
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
 }
 
-// newRequestID returns 8 random hex characters: short enough to read in a log,
-// random enough not to repeat in practice.
+// newRequestID returns 8 random hex characters: short to read, unlikely to repeat.
 func newRequestID() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)

@@ -16,10 +16,7 @@ import (
 	"static-site-hosting/services"
 )
 
-// These tests drive the real HTTP routes end to end: a real SQLite database
-// file and real storage folder (both in a temp dir), the real mux, and the
-// example bundles from /examples. Only the network is skipped: requests go
-// straight to the handler through httptest.
+// End-to-end tests of the HTTP routes with a real SQLite file and storage folder, without the network.
 
 const (
 	simpleZip  = "../examples/simple-bundle.zip"
@@ -34,8 +31,7 @@ func newTestServer(t *testing.T) (http.Handler, *API) {
 	return h, api
 }
 
-// newTestServerWithDB is newTestServer that also returns the database, so a
-// test can close it to simulate the database failing.
+// newTestServerWithDB also returns the database, so a test can close it to simulate a failure.
 func newTestServerWithDB(t *testing.T) (http.Handler, *API, *sql.DB) {
 	t.Helper()
 	dir := t.TempDir()
@@ -57,8 +53,7 @@ func newTestServerWithDB(t *testing.T) (http.Handler, *API, *sql.DB) {
 	return mux, api, db
 }
 
-// do sends a request with the API key, like an authorized client.
-// auth_test.go covers requests without it.
+// do sends an authorized request; auth_test.go covers requests without the key.
 func do(h http.Handler, method, url, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, url, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+testAPIKey)
@@ -210,9 +205,7 @@ func TestUploadErrors(t *testing.T) {
 	expectStatus(t, uploadFile(t, h, "/sites/demo/deployments", simpleZip), http.StatusRequestEntityTooLarge)
 }
 
-// TestRollbackAndPreview walks the full release flow from the manual test:
-// deploy v1, upload v2 without going live, preview it, promote it, roll back,
-// and refuse to activate a failed deployment.
+// TestRollbackAndPreview walks the full release flow: deploy, stage, preview, promote, roll back.
 func TestRollbackAndPreview(t *testing.T) {
 	h, _ := newTestServer(t)
 	createSite(t, h, "demo")
@@ -263,8 +256,7 @@ func TestRollbackAndPreview(t *testing.T) {
 	expectPage(t, h, "/s/demo/", "Hello, World!")
 }
 
-// TestDeploymentsAreScopedToTheirSite checks one site can't activate or
-// preview another site's deployment by putting its id in the URL.
+// TestDeploymentsAreScopedToTheirSite checks a site can't use another site's deployment id.
 func TestDeploymentsAreScopedToTheirSite(t *testing.T) {
 	h, _ := newTestServer(t)
 	createSite(t, h, "alpha")

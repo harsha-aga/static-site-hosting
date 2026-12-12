@@ -49,8 +49,7 @@ func TestNewDeploymentIDFormat(t *testing.T) {
 		t.Fatalf("id %q does not match YYYYMMDDTHHMMSS-xxxxxxxx", id)
 	}
 
-	// The prefix is the current UTC time, so ids sort in upload order:
-	// a fixed-width timestamp sorts the same as text and as time.
+	// The prefix is the UTC time, so ids sort in upload order.
 	stamp, err := time.Parse("20060102T150405", id[:15])
 	if err != nil {
 		t.Fatal(err)
@@ -61,8 +60,7 @@ func TestNewDeploymentIDFormat(t *testing.T) {
 }
 
 func TestNewDeploymentIDUnique(t *testing.T) {
-	// Many ids in the same second must still differ: that is what the
-	// random suffix is for.
+	// The random suffix keeps ids from the same second unique.
 	seen := make(map[string]bool)
 	for i := 0; i < 1000; i++ {
 		id := NewDeploymentID()

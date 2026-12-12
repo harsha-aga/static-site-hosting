@@ -9,10 +9,7 @@ const (
 	StatusFailed    = "failed"
 )
 
-// Site is a hosted website. ActiveDeploymentID points at the deployment
-// currently served live; it is nil until the site's first successful deploy.
-// Title and Description are set by the user (empty if not given); they
-// describe the site as a whole, so new uploads and rollbacks don't change them.
+// Site is a hosted website; ActiveDeploymentID is the live version (nil until the first deploy).
 type Site struct {
 	Name               string    `json:"name"`
 	Title              string    `json:"title"`

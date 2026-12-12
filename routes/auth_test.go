@@ -69,8 +69,7 @@ func TestCorrectAPIKeyIsAccepted(t *testing.T) {
 	}
 }
 
-// TestRejectedRequestsChangeNothing makes sure a request without the key is
-// stopped before the handler runs, not after it has done its work.
+// TestRejectedRequestsChangeNothing checks a request without the key is stopped before the handler runs.
 func TestRejectedRequestsChangeNothing(t *testing.T) {
 	h, _ := newTestServer(t)
 	createSite(t, h, "demo")

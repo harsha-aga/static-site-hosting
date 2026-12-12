@@ -15,8 +15,7 @@ type zipEntry struct {
 	symlink bool
 }
 
-// makeZip builds a zip file on disk from the given entries and returns its path.
-// Building malicious zips in code means no fixture files are needed.
+// makeZip builds a zip from entries, so malicious zips need no fixture files.
 func makeZip(t *testing.T, entries []zipEntry) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "bundle.zip")

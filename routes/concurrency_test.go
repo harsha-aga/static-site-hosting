@@ -11,10 +11,7 @@ import (
 	"static-site-hosting/models"
 )
 
-// These tests fire many requests at the same moment, the way real traffic
-// arrives. Run them with the race detector to also catch unsafe memory access:
-//
-//	go test -race -run Concurrent ./routes/
+// These tests fire many requests at once; run them with -race (go test -race -run Concurrent ./routes/).
 
 const parallel = 20
 
@@ -34,8 +31,7 @@ func runParallel(n int, fn func(i int)) {
 	wg.Wait()
 }
 
-// TestConcurrentUploads deploys many bundles to one site at once while other
-// requests read the site. Every upload must succeed and be recorded.
+// TestConcurrentUploads checks simultaneous uploads all succeed and are recorded.
 func TestConcurrentUploads(t *testing.T) {
 	h, api := newTestServer(t)
 	api.KeepDeployments = 0 // keep every upload so all of them can be counted
@@ -88,8 +84,7 @@ func TestConcurrentUploads(t *testing.T) {
 	}
 }
 
-// TestConcurrentSiteCreation sends the same new site name many times at once.
-// Exactly one request may win; the rest must get 409, never a 500.
+// TestConcurrentSiteCreation checks exactly one of many identical creates wins; the rest get 409.
 func TestConcurrentSiteCreation(t *testing.T) {
 	h, _ := newTestServer(t)
 
@@ -113,9 +108,7 @@ func TestConcurrentSiteCreation(t *testing.T) {
 	}
 }
 
-// TestConcurrentActivations switches the live deployment back and forth from
-// many requests at once. Every switch must succeed, and afterwards exactly
-// one deployment is live.
+// TestConcurrentActivations checks simultaneous switches all succeed and leave exactly one live.
 func TestConcurrentActivations(t *testing.T) {
 	h, _ := newTestServer(t)
 	createSite(t, h, "demo")
@@ -146,10 +139,7 @@ func TestConcurrentActivations(t *testing.T) {
 	}
 }
 
-// TestConcurrentUploadsWithPruning uploads many bundles at once with a small
-// retention limit, so several uploads prune at the same moment and may pick
-// the same old deployments. Every upload must still succeed, the limit must
-// hold, the site must stay up, and every remaining row must have its files.
+// TestConcurrentUploadsWithPruning checks simultaneous uploads with pruning keep the limit and the site up.
 func TestConcurrentUploadsWithPruning(t *testing.T) {
 	h, api := newTestServer(t)
 	api.KeepDeployments = 3

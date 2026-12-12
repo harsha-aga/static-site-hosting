@@ -9,10 +9,7 @@ import (
 	"testing"
 )
 
-// TestInternalErrorsDontLeak closes the database mid-test so every request
-// that needs it fails, then checks each one gets a 500 whose body says only
-// "internal server error": no SQL, file paths or driver messages reach the
-// client. The real cause must still be in the server log.
+// TestInternalErrorsDontLeak checks database failures return a generic 500 and are logged.
 func TestInternalErrorsDontLeak(t *testing.T) {
 	h, _, db := newTestServerWithDB(t)
 	createSite(t, h, "demo")
@@ -94,9 +91,7 @@ func TestInternalErrorsDontLeak(t *testing.T) {
 	}
 }
 
-// TestInvalidSiteNamesAreNotFound sends names that can never exist (capitals,
-// underscores) to every route that takes a site name. They are rejected before
-// any database lookup, as "not found".
+// TestInvalidSiteNamesAreNotFound checks invalid names get 404 without a database lookup.
 func TestInvalidSiteNamesAreNotFound(t *testing.T) {
 	h, _ := newTestServer(t)
 	for _, req := range []struct{ method, url, body string }{

@@ -40,11 +40,7 @@ func (a *API) ServeSite(w http.ResponseWriter, r *http.Request) {
 	serveFromDir(w, r, dir, r.PathValue("path"), *site.ActiveDeploymentID)
 }
 
-// RedirectToSlash handles GET /s/{name} (no trailing slash) by redirecting to /s/{name}/.
-//
-// This matters because the browser resolves relative links against the URL.
-// On /s/simple, a link to "style.css" would load /s/style.css (wrong).
-// On /s/simple/, it loads /s/simple/style.css (right).
+// RedirectToSlash sends /s/{name} to /s/{name}/, so relative links like "style.css" resolve inside the site.
 func RedirectToSlash(w http.ResponseWriter, r *http.Request) {
 	target := r.URL.EscapedPath() + "/"
 	if r.URL.RawQuery != "" {
@@ -53,12 +49,7 @@ func RedirectToSlash(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusMovedPermanently)
 }
 
-// serveFromDir serves one file of a deployment folder. version is the
-// deployment id; it goes into the ETag so browser caches are per deployment.
-//
-// os.OpenRoot confines every file access to dir: even a path with ".." or a
-// symlink cannot reach a file outside it. This is enforced by the OS-level
-// lookup, not just by string checks.
+// serveFromDir serves one file of a deployment; os.OpenRoot stops any path from escaping dir.
 func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel, version string) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -68,8 +59,7 @@ func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel, version stri
 	}
 	defer root.Close()
 
-	// Turn the URL path into a clean path relative to the deployment folder.
-	// Cleaning against "/" turns "../../x" into "x", so it can't climb out.
+	// Clean the path against "/" so "../../x" becomes "x" and can't climb out.
 	name := strings.TrimPrefix(path.Clean("/"+rel), "/")
 	if name == "" {
 		name = "."
@@ -81,8 +71,7 @@ func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel, version stri
 		return
 	}
 
-	// A folder: serve its index.html, but only once the URL ends in "/",
-	// so relative links inside that page resolve to the right folder.
+	// A folder serves its index.html, once the URL ends in "/" so relative links work.
 	if info.IsDir() {
 		if !strings.HasSuffix(r.URL.Path, "/") {
 			RedirectToSlash(w, r)
@@ -106,24 +95,14 @@ func serveFromDir(w http.ResponseWriter, r *http.Request, dir, rel, version stri
 
 	setFileHeaders(w, name)
 
-	// Caching is keyed on the deployment, not on file timestamps.
-	//
-	// A timestamp check ("changed since 07:53?") breaks rollback: the older
-	// deployment's files really are older, so the server would answer
-	// 304 Not Modified and the browser would keep showing the newer site.
-	// An ETag built from the deployment id and the file path changes whenever
-	// a different deployment is live, and a deployment's files never change
-	// after upload, so it is always correct.
+	// The ETag is per deployment, not per timestamp, so a rollback to older files never gets a stale 304.
 	w.Header().Set("ETag", etag(version, name))
 
-	// ServeContent sets Content-Type from the file extension and handles HEAD,
-	// Range requests and If-None-Match (304 when the ETag still matches).
-	// A zero time disables Last-Modified and If-Modified-Since on purpose.
+	// ServeContent handles Content-Type, HEAD, Range and 304s; a zero time turns off Last-Modified on purpose.
 	http.ServeContent(w, r, name, time.Time{}, f)
 }
 
-// etag identifies one file of one deployment, e.g. "20261210T150405-a1b2c3d4-9f3c...".
-// The path is hashed so the tag never contains characters an ETag can't hold.
+// etag identifies one file of one deployment; the path is hashed to keep the tag valid.
 func etag(version, name string) string {
 	h := fnv.New64a()
 	h.Write([]byte(name))
@@ -147,11 +126,9 @@ func serveNotFound(w http.ResponseWriter, r *http.Request, root *os.Root) {
 }
 
 func setFileHeaders(w http.ResponseWriter, name string) {
-	// Stop browsers from guessing a file's type (e.g. running an uploaded
-	// .txt as a script); trust the Content-Type we send.
+	// Don't let browsers guess file types (e.g. run a .txt as a script).
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// HTML is revalidated on every visit, so a new deploy or a rollback
-	// shows up immediately instead of serving a cached old page.
+	// Revalidate HTML on every visit, so deploys and rollbacks show up at once.
 	if strings.HasSuffix(name, ".html") {
 		w.Header().Set("Cache-Control", "no-cache")
 	}

@@ -17,8 +17,7 @@ import (
 	"static-site-hosting/services"
 )
 
-// These tests start the real server with run(), on a random port, and talk to
-// it over real TCP connections, the same way curl and a browser do.
+// These tests run the real server on a random port and talk to it over TCP.
 
 const simpleZip = "../examples/simple-bundle.zip"
 
@@ -119,9 +118,7 @@ func mustStatus(t *testing.T, resp *http.Response, err error, want int) string {
 	return string(body)
 }
 
-// TestServerSurvivesRestart deploys a site over the network, stops the server,
-// starts a new one on the same database and data folder, and checks the site
-// is still served.
+// TestServerSurvivesRestart checks a deployed site is still served after a restart.
 func TestServerSurvivesRestart(t *testing.T) {
 	cfg := testConfig(t)
 
@@ -146,9 +143,7 @@ func TestServerSurvivesRestart(t *testing.T) {
 	s.stop(t)
 }
 
-// TestGracefulShutdownFinishesUploads starts an upload, triggers shutdown
-// halfway through it, and checks the upload still completes while new
-// connections are refused.
+// TestGracefulShutdownFinishesUploads checks an upload in progress completes during shutdown.
 func TestGracefulShutdownFinishesUploads(t *testing.T) {
 	cfg := testConfig(t)
 	s := start(t, cfg)
@@ -204,9 +199,7 @@ func TestGracefulShutdownFinishesUploads(t *testing.T) {
 	}
 }
 
-// TestSlowClientIsDisconnected sends half a request and then stalls, like a
-// Slowloris attack. The server must close the connection after
-// ReadHeaderTimeout instead of holding it open.
+// TestSlowClientIsDisconnected checks a stalled client (Slowloris) gets disconnected.
 func TestSlowClientIsDisconnected(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.ReadHeaderTimeout = 200 * time.Millisecond
@@ -244,9 +237,7 @@ func TestBadAddressFailsFast(t *testing.T) {
 	}
 }
 
-// TestStartupRecoversInterruptedUploads fakes the state a crash mid-upload
-// leaves behind (a deployment stuck at "uploading" and a half-written temp
-// folder), starts the server, and checks both are cleaned up.
+// TestStartupRecoversInterruptedUploads checks startup cleans up after a crash mid-upload.
 func TestStartupRecoversInterruptedUploads(t *testing.T) {
 	cfg := testConfig(t)
 
@@ -296,8 +287,7 @@ func TestRunRequiresAPIKey(t *testing.T) {
 	}
 }
 
-// TestManagementNeedsKeyOverTheNetwork checks the key is enforced on the real
-// server, while sites stay public.
+// TestManagementNeedsKeyOverTheNetwork checks the key is enforced on the real server; sites stay public.
 func TestManagementNeedsKeyOverTheNetwork(t *testing.T) {
 	s := start(t, testConfig(t))
 	defer s.stop(t)
